@@ -1,0 +1,472 @@
+---
+title: "04 - Modeling data: sepsis cohort, X, Y and Z (versions A and B)"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r run-rmd-helper, include=FALSE}
+# Run the R chunks of another .Rmd file in the global environment
+# (skips chunks marked eval=FALSE). Used instead of source(), which only runs plain .R files.
+run_rmd <- function(path, envir = globalenv()) {
+  lines  <- readLines(path, warn = FALSE)
+  starts <- grep("^```\\{r", lines)
+  ends   <- grep("^```\\s*$", lines)
+  for (s in starts) {
+    e <- min(ends[ends > s])
+    if (grepl("eval\\s*=\\s*FALSE", lines[s])) next
+    if (e > s + 1) eval(parse(text = lines[(s + 1):(e - 1)]), envir = envir)
+  }
+  invisible(path)
+}
+```
+
+Shared data file for the modeling. Reads the outputs of 01-03 (does not rebuild them) and
+builds the analysis data used by both modeling files: sections 1-5 define the cohort,
+treatment `X`, outcome `Y`, the adjustment set `Z`, and two versions of the data:
+
+* **Version A** (missing values kept): `dat`, `z`, `x`, `y` (all patients).
+* **Version B** (complete cases): `dat_cc`, `z_cc`, `x_cc`, `y_cc`.
+
+The estimation (sections 6-12) lives in two files that run this one first:
+`modeling_A.Rmd` (version A) and `modeling_B.Rmd` (version B). The layout follows the
+course's vignette 04 (*Causal Effect Estimation*, https://dplecko.com/ci420/R/04-est.html).
+Naming follows the vignette: `X` = treatment, `Y` = outcome, `Z` = adjustment set.
+
+## 1. Data loading
+
+```{r load-data}
+# install.packages(c("duckdb", "DBI", "dplyr", "tidyr", "knitr"))
+# Connection, views and helpers (q(), cached(), proj_dir, cache_dir) from 01
+if (!exists("con") || !DBI::dbIsValid(con)) {
+  run_rmd(if (file.exists("01_setup_duckdb.Rmd")) "01_setup_duckdb.Rmd" else "Code/01_setup_duckdb.Rmd")
+}
+sepsis_dir <- file.path(proj_dir, "Data", "Sepsis")
+
+# One row per sepsis ICU stay, built by 03_sepsis_cohort.Rmd
+sepsis_data <- readRDS(file.path(sepsis_dir, "sepsis_stays.rds"))
+
+# Analysis unit: each patient's first sepsis ICU stay (one row per patient)
+dat <- sepsis_data |> filter(sepsis_stay_number == 1)
+cat("Analysis rows (first sepsis ICU stay per patient):", nrow(dat), "\n")
+```
+
+## 2. Treatment X: vancomycin
+
+IV vancomycin appears in two places: `inputevents` (label "Vancomycin", ICU charting,
+~60% of sepsis stays) and `emar` (medication "Vancomycin", ~38%). Oral liquid, enema,
+catheter locks, ophthalmic and intrathecal forms are a different use (e.g. oral vanco is
+for C. diff) and are left out here. `X_vanco = 1` if the first IV dose is within
+`tx_window_h` (24) hours of ICU admission. Time zero is ICU admission. Two exclusions:
+
+- **New-user design:** patients who received IV vancomycin at any point in the same
+  hospital admission **before** ICU admission (eMAR on the ward, or ICU charting just
+  before `intime`) are dropped. For them the drug started before time zero, so their ICU
+  baseline would be post-treatment. The results therefore apply to septic ICU patients
+  not already on vancomycin. (Doses given in the ED are not in these tables.)
+- Patients whose ICU stay is shorter than `min_icu_h` (24) hours are dropped, so everyone
+  left had the full window to be treated.
+- **Comparison group = other antibiotics:** only patients who received at least one
+  *other* systemic antibacterial in the same window are kept. The contrast is therefore
+  **vancomycin + other antibiotics (`X_vanco = 1`) vs other antibiotics without
+  vancomycin (`X_vanco = 0`)**: the effect of *adding* MRSA coverage to standard sepsis
+  antibiotics.
+
+Why this comparison (decided 2026-11-30): among the 9,045 new users, vancomycin is
+almost never given alone (125 patients, ~2% of those treated), so "vancomycin" in practice
+means vancomycin added to other coverage. The untreated group mixed patients on other
+antibiotics (2,898) with patients on no antibiotic in the first 24 h (916). The
+no-antibiotic group looks unusual (highest 30-day mortality, 37%, but the least septic-shock
+coding), likely reflecting comfort care, antibiotics given in the ED, or miscoded sepsis,
+all largely unmeasured. A three-level treatment was considered but would need a
+multinomial propensity model and two contrasts, breaking the binary structure of vignette
+04. Restricting to antibiotic-treated patients keeps a binary treatment, makes the groups
+more comparable, and asks a clinically debated question. Dropped: the no-antibiotic and
+vancomycin-only patients (about 1,050).
+
+Other antibiotics are identified from ICU charting (`inputevents`, category "Antibiotics",
+antibacterials only) and eMAR (administered doses, topical/ophthalmic/lock/inhaled forms
+excluded), from ICU admission to `tx_window_h` hours after.
+
+```{r treatment}
+tx_window_h <- 24  # hours after ICU admission
+
+# First IV vancomycin time per sepsis ICU stay (from either source)
+cached("vanco_first", sprintf(r"(
+  WITH stays AS (SELECT stay_id, hadm_id, intime, outtime FROM sepsis_stays),
+  given AS (
+    SELECT s.stay_id, ie.starttime AS given_time
+    FROM read_parquet('%s') ie
+    JOIN stays s ON ie.stay_id = s.stay_id
+    JOIN d_items d ON CAST(d.itemid AS BIGINT) = ie.itemid
+    WHERE d.label = 'Vancomycin'
+    UNION ALL
+    SELECT s.stay_id, e.charttime AS given_time
+    FROM read_parquet('%s') e
+    JOIN stays s ON e.hadm_id = s.hadm_id
+    WHERE e.event_txt = 'Administered' AND lower(e.medication) = 'vancomycin'
+      AND e.charttime BETWEEN s.intime AND s.outtime
+  )
+  SELECT stay_id, MIN(given_time) AS vanco_first_time
+  FROM given GROUP BY stay_id
+)", file.path(sepsis_dir, "inputevents.parquet"), file.path(sepsis_dir, "emar.parquet")))
+
+dat <- dat |>
+  left_join(q("SELECT * FROM vanco_first"), by = "stay_id") |>
+  mutate(vanco_hours = as.numeric(difftime(vanco_first_time, intime, units = "hours")),
+         X_vanco = as.integer(!is.na(vanco_hours) & vanco_hours <= tx_window_h))
+
+# Drop patients who leave the ICU (discharge or death) within min_icu_h hours of admission:
+# they had less time to be given vancomycin, which would bias the untreated group.
+min_icu_h <- 24  # hours; set equal to tx_window_h so everyone has the full window
+n_before <- nrow(dat)
+dat <- dat |> filter(icu_los_days * 24 >= min_icu_h)
+cat("Dropped", n_before - nrow(dat), "patients with an ICU stay under", min_icu_h, "h;",
+    nrow(dat), "remain\n")
+
+# New-user design: drop patients given IV vancomycin before ICU admission in the same
+# hospital admission (eMAR doses on the ward, or a first ICU-charted dose before intime)
+prior_users <- q(sprintf(r"(
+  SELECT DISTINCT ss.stay_id
+  FROM sepsis_stays ss
+  JOIN read_parquet('%s') e ON e.hadm_id = ss.hadm_id
+  WHERE ss.sepsis_stay_number = 1
+    AND e.event_txt = 'Administered' AND lower(e.medication) = 'vancomycin'
+    AND e.charttime < ss.intime
+)", file.path(sepsis_dir, "emar.parquet")))$stay_id
+n_before <- nrow(dat)
+dat <- dat |> filter(!stay_id %in% prior_users, !(!is.na(vanco_hours) & vanco_hours < 0))
+cat("Dropped", n_before - nrow(dat), "patients given IV vancomycin before ICU admission;",
+    nrow(dat), "remain\n")
+
+# Keep only patients given another systemic antibacterial (not vancomycin) within the window
+abx_regex  <- paste0("cef|keflex|cephalexin|piperacillin|ampicillin|unasyn|nafcillin|oxacillin|",
+                     "penicillin|meropenem|imipenem|ertapenem|aztreonam|floxacin|metronidazole|",
+                     "azithromycin|erythromycin|clindamycin|doxycycline|tigecycline|linezolid|",
+                     "daptomycin|gentamicin|tobramycin|amikacin|bactrim|sulfamethoxazole|colistin|",
+                     "synercid|chloramphenicol|rifampin")
+abx_exclude <- "ophth|cream|gel|topical|lock|inhal|solution|oint"  # non-systemic eMAR forms
+other_abx <- q(sprintf(r"(
+  WITH s AS (SELECT stay_id, hadm_id, intime FROM sepsis_stays WHERE sepsis_stay_number = 1)
+  SELECT DISTINCT s.stay_id
+  FROM s
+  JOIN read_parquet('%s') ie ON ie.stay_id = s.stay_id
+  JOIN d_items d ON CAST(d.itemid AS BIGINT) = ie.itemid
+  WHERE d.category = 'Antibiotics' AND regexp_matches(lower(d.label), '%s')
+    AND ie.starttime >= s.intime AND ie.starttime <= s.intime + INTERVAL %d HOUR
+  UNION
+  SELECT DISTINCT s.stay_id
+  FROM s
+  JOIN read_parquet('%s') e ON e.hadm_id = s.hadm_id
+  WHERE e.event_txt = 'Administered' AND regexp_matches(lower(e.medication), '%s')
+    AND NOT regexp_matches(lower(e.medication), '%s')
+    AND e.charttime >= s.intime AND e.charttime <= s.intime + INTERVAL %d HOUR
+)", file.path(sepsis_dir, "inputevents.parquet"), abx_regex, tx_window_h,
+    file.path(sepsis_dir, "emar.parquet"), abx_regex, abx_exclude, tx_window_h))$stay_id
+
+n_before <- nrow(dat)
+dat <- dat |> filter(stay_id %in% other_abx)
+cat("Dropped", n_before - nrow(dat), "patients with no other antibiotic in the first",
+    tx_window_h, "h;", nrow(dat), "remain\n")
+
+print(kable(dat |> count(X_vanco) |> mutate(pct = round(100 * n / sum(n), 1)),
+      caption = sprintf("IV vancomycin within %d h of ICU admission (X_vanco), all on other antibiotics", tx_window_h)))
+```
+
+## 2b. Baseline severity (before treatment)
+
+Each lab and vital is the **first reading** in its window, and for treated patients only
+readings taken **before the first vancomycin dose** count. Labs: from 6 h before ICU
+admission; vitals: from ICU admission (as in 02). Window end: the first dose for treated
+patients (`X_vanco = 1`), otherwise `tx_window_h` hours after ICU admission. Columns are
+named `bl_<variable>`; a patient with no reading in the window gets
+`NA` (missing-data handling: see section 5). The query covers all first stays; the
+left join keeps only patients still in `dat` after the exclusions in section 2.
+
+```{r baseline-severity}
+baseline_long <- q(sprintf(r"(
+  WITH s AS (
+    SELECT ss.stay_id, ss.hadm_id, ss.intime,
+           CASE WHEN f.vanco_first_time <= ss.intime + INTERVAL %d HOUR
+                THEN f.vanco_first_time ELSE ss.intime + INTERVAL %d HOUR END AS cutoff
+    FROM sepsis_stays ss LEFT JOIN vanco_first f ON f.stay_id = ss.stay_id
+    WHERE ss.sepsis_stay_number = 1
+  )
+  SELECT s.stay_id, l.variable, arg_min(l.value, l.charttime) AS value
+  FROM s JOIN labs l ON l.hadm_id = s.hadm_id
+  WHERE l.charttime >= s.intime - INTERVAL 6 HOUR AND l.charttime < s.cutoff
+  GROUP BY s.stay_id, l.variable
+  UNION ALL
+  SELECT s.stay_id, v.variable, arg_min(v.value, v.charttime) AS value
+  FROM s JOIN vitals v ON v.stay_id = s.stay_id
+  WHERE v.charttime >= s.intime AND v.charttime < s.cutoff
+  GROUP BY s.stay_id, v.variable
+)", tx_window_h, tx_window_h))
+
+baseline <- baseline_long |>
+  pivot_wider(names_from = variable, values_from = value, names_prefix = "bl_")
+dat <- dat |> left_join(baseline, by = "stay_id")
+
+# Share of patients with each baseline measurement, by treatment group
+bl_vars <- setdiff(names(baseline), "stay_id")
+print(kable(dat |>
+        group_by(X_vanco) |>
+        summarise(across(all_of(bl_vars), \(x) round(100 * mean(!is.na(x)), 1))) |>
+        pivot_longer(-X_vanco, names_to = "variable", values_to = "pct_measured") |>
+        pivot_wider(names_from = X_vanco, values_from = pct_measured, names_prefix = "X_vanco_"),
+      caption = "Baseline measurements available (% of patients), by treatment"))
+```
+
+## 3. Outcome and helpers
+
+Outcome: `Y_death` = `death_30d`. Other candidates in `dat`: `death_hosp`, `death_1yr`.
+
+`death_30d` = died within 30 days of ICU admission, in or out of hospital. It uses `dod`
+from the patients table (a date, so the 30th day counts in full). MIMIC-IV's `dod` covers
+in-hospital deaths and state records up to one year after discharge, so a 30-day window
+is fully observed.
+
+```{r outcome}
+dod <- q(sprintf("SELECT subject_id, dod FROM read_parquet('%s')",
+                 file.path(sepsis_dir, "patients.parquet")))
+dat <- dat |>
+  left_join(dod, by = "subject_id") |>
+  mutate(death_30d = as.integer(!is.na(dod) & as.Date(dod) <= as.Date(intime) + 30))
+
+print(kable(dat |> summarise(across(c(death_hosp, death_30d, death_1yr),
+                                    \(x) round(100 * mean(x), 1))),
+      caption = "Mortality (% of patients)"))
+
+dat <- dat |> mutate(Y_death = death_30d)  # 30-day mortality
+X <- "X_vanco"
+Y <- "Y_death"
+```
+
+Helpers adapted from the setup chunk of vignette 04.
+
+```{r helpers}
+# install.packages(c("data.table", "xgboost", "ggplot2"))
+library(data.table)
+library(xgboost)
+library(ggplot2)
+set.seed(2026)
+
+# Keep probabilities away from 0 and 1 (stabilizes 1 / pi weights)
+clip01 <- function(p, eps = 1e-3) pmin(pmax(p, eps), 1 - eps)
+
+# Format a proportion as a percent string, e.g. -0.0103 -> "-1.0%"
+pct <- function(x, digits = 1) paste0(formatC(100 * x, format = "f", digits = digits), "%")
+
+# Print "estimate [lower, upper]"
+report_estimate <- function(estimate, interval) {
+  cat(pct(estimate), " [", pct(interval[1]), ", ", pct(interval[2]), "]\n", sep = "")
+}
+
+# Fit a binary XGBoost model; the number of rounds is chosen by 5-fold CV with early stopping.
+# df must be all numeric (one-hot encode factors first); NA values are allowed.
+cv_xgb <- function(df, y, weights = NULL, ...) {
+  dtrain <- xgb.DMatrix(data = as.matrix(df), label = y, weight = weights)
+  params <- list(objective = "binary:logistic", eval_metric = "logloss")
+  cv <- xgb.cv(params = params, data = dtrain, nrounds = 1000, nfold = 5,
+               early_stopping_rounds = 10, verbose = FALSE, ...)
+  best <- cv$best_iteration
+  if (is.null(best) || length(best) == 0) best <- cv$early_stop$best_iteration
+  if (is.null(best) || length(best) == 0) best <- cv$niter
+  xgb.train(params = params, data = dtrain, nrounds = best)
+}
+
+# Predict from an XGBoost model; do_x sets treatment column X to a fixed value (0 or 1) first
+pred_xgb <- function(mod, df_test, do_x = NULL, X = "X") {
+  df_test <- as.data.frame(df_test)
+  if (!is.null(do_x)) df_test[[X]] <- do_x
+  predict(mod, as.matrix(df_test))
+}
+```
+
+## 4. Statistical association via TV
+
+Total variation: TV = E[Y | X = 1] - E[Y | X = 0], the crude difference in 30-day
+mortality between patients who did and did not get vancomycin (all on other antibiotics).
+It is an association, not
+a causal effect: it mixes the drug's effect with differences between the two groups.
+
+```{r tv}
+x <- dat[[X]]
+y <- dat[[Y]]
+TV <- mean(y[x == 1]) - mean(y[x == 0])
+
+print(kable(dat |> group_by(X_vanco) |>
+              summarise(n = n(), deaths = sum(Y_death), pct_death = round(100 * mean(Y_death), 1)),
+      caption = "30-day mortality: vancomycin + other antibiotics (1) vs other antibiotics only (0)"))
+cat("TV:", pct(TV), "\n")
+```
+
+## 5. Causal modeling: what is the graph?
+
+TODO: DAG with justification (age, sex, race, insurance, comorbidities, severity ->
+vancomycin and death; which variables are measured after treatment starts).
+
+Adjustment set so far: demographics `age`, `gender`, `race_group`, `insurance`.
+`admission_group`, the six comorbidity flags (`Z_comorb`: diabetes, CKD, heart failure,
+hypertension, COPD, cancer) and 17 baseline severity variables (`Z_sev`) are also in.
+`careunit_group` (the first ICU unit, collapsed) is also in; see below. Race is grouped the same way as in 03_sepsis_cohort.Rmd. Missing insurance
+(84 patients after the section 2 exclusions) is its own level, "Unknown", like race.
+
+`admission_group` collapses MIMIC-IV's nine `admission_type` values into three groups.
+The raw categories mostly record the administrative route of admission, not a clinical
+difference (e.g. a septic ED patient can be coded `EW EMER.` or `OBSERVATION ADMIT`
+depending on observation status), so they are grouped by whether the admission was planned:
+
+- **Emergency** (`EW EMER.`, `DIRECT EMER.`, `OBSERVATION ADMIT`, `EU OBSERVATION`,
+  `DIRECT OBSERVATION`): unplanned, mostly through this hospital's ED. Observation types
+  are ED patients held under observation status. n = 6,051 after the section 2 exclusions.
+- **Urgent** (`URGENT`): kept separate because 93% are transfers from another hospital.
+  These patients may have received antibiotics, including vancomycin, at the outside
+  hospital (not recorded in MIMIC), their baseline is later in their illness, and their
+  30-day mortality is higher (35.6% vs 30.3% for `EW EMER.`, before the new-user
+  exclusion). n = 1,779.
+- **Elective** (`ELECTIVE`, `SURGICAL SAME DAY ADMISSION`): planned admissions, merged
+  because both are small (n = 167 together), avoiding near-empty levels (positivity).
+
+Caveat: about 1,000 `EW EMER.` patients are also transfers, so Urgent is an imperfect
+transfer marker; a `transfer` flag from `admission_location` (admissions table) would be sharper.
+
+`careunit_group` collapses `first_careunit` (14 units in this cohort, eight with fewer than
+70 patients and five with 15 or fewer) into four groups (decided 2026-12-01). Tiny units
+give the propensity model almost nothing to learn from, so XGBoost can push pi toward 0 or 1
+and single patients get huge weights (a positivity problem), and their outcome rates are
+mostly noise. The unit captures the type of patient (medical / surgical / cardiac / neuro)
+and unit prescribing habits, both measured at ICU admission. Counts after section 2:
+
+- **Medical** (reference): MICU, MICU/SICU, Medicine, ICU (unspecified). n = 5,378; 66%
+  vanco; 32% 30-day death. MICU/SICU is mixed but mostly medical and looks like MICU.
+- **Surgical/Trauma**: SICU, Trauma SICU, Surgery/Vascular/Intermediate, Surgery/Trauma,
+  PACU. n = 1,671; 60% vanco; 25% death.
+- **Cardiac**: CCU, CVICU. n = 809; 61% vanco; 36% death (CCU 41% vs CVICU 26%).
+- **Neuro**: Neuro SICU, Neuro Intermediate, Neuro Stepdown. n = 138; 48% vanco; 25% death.
+  Kept separate because its vanco use is clearly lower.
+
+**Baseline severity and missing values.** `Z_sev` holds the 17 well-measured `bl_*`
+variables. Two analysis versions are built:
+
+- **Version A, missing values kept** (`dat`, `z`, `x`, `y`; 7,996 patients). XGBoost does
+  not impute. At each split in a tree it learns a *default direction*: rows with a missing
+  value are all sent left or right, whichever lowers the loss most in training. So
+  "missing" is treated as information (e.g. a lab not drawn). This only works for XGBoost
+  models; the logistic GLM (section 7.2) cannot take `NA`, so for the GLM use version B
+  or add missing-indicators.
+- **Version B, complete cases** (`dat_cc`, `z_cc`, `x_cc`, `y_cc`; 6,084 patients: 3,453
+  treated, 2,631 untreated). Only patients with every `Z` variable observed. Simpler, works
+  for every model, but drops ~24% of patients, and not at random: treated patients'
+  baseline window ends at their first dose, so they are more often missing labs (e.g.
+  creatinine missing in ~14% of treated vs <1% of untreated). Patients dosed quickly,
+  likely the sickest, are dropped more often.
+
+Comparing the two versions is a check on how much the missing-data choice matters.
+
+```{r adjustment-set}
+dat <- dat |>
+  mutate(
+    race_group = case_when(
+      grepl("^WHITE|^PORTUGUESE", race)                     ~ "White",
+      grepl("^BLACK", race)                                 ~ "Black",
+      grepl("^HISPANIC|^SOUTH AMERICAN", race)              ~ "Hispanic/Latino",
+      grepl("^ASIAN", race)                                 ~ "Asian",
+      grepl("^UNKNOWN|^UNABLE|DECLINED", race) | is.na(race) ~ "Unknown",
+      TRUE                                                  ~ "Other"),
+    race_group = relevel(factor(race_group), ref = "White"),
+    insurance  = relevel(factor(coalesce(insurance, "Unknown")), ref = "Medicare"),
+    gender     = factor(gender),
+    admission_group = case_when(
+      admission_type == "URGENT"                                        ~ "Urgent",
+      admission_type %in% c("ELECTIVE", "SURGICAL SAME DAY ADMISSION")  ~ "Elective",
+      TRUE                                                              ~ "Emergency"),
+    admission_group = relevel(factor(admission_group), ref = "Emergency"),
+    careunit_group = case_when(
+      first_careunit %in% c("Medical Intensive Care Unit (MICU)",
+                            "Medical/Surgical Intensive Care Unit (MICU/SICU)",
+                            "Medicine", "Intensive Care Unit (ICU)")       ~ "Medical",
+      first_careunit %in% c("Coronary Care Unit (CCU)",
+                            "Cardiac Vascular Intensive Care Unit (CVICU)",
+                            "Medicine/Cardiology Intermediate")            ~ "Cardiac",
+      grepl("Neuro", first_careunit)                                       ~ "Neuro",
+      TRUE                                                                 ~ "Surgical/Trauma"),
+    careunit_group = relevel(factor(careunit_group), ref = "Medical"))
+
+Z_demo  <- c("age", "gender", "race_group", "insurance")
+Z_admit <- c("admission_group", "careunit_group")
+# Baseline severity: the well-measured bl_* variables (about 89-99% present). Sparse ones
+# (lactate, pO2, bilirubin, FiO2, arterial BP, weight, height) are left out.
+Z_sev   <- paste0("bl_", c("heart_rate", "resp_rate", "spo2", "temp_c",
+                           "gcs_eye", "gcs_verbal", "gcs_motor",
+                           "map_noninvasive", "sbp_noninvasive",
+                           "creatinine", "bun", "wbc", "platelets", "sodium",
+                           "potassium", "glucose", "hemoglobin"))
+# Comorbidities: ICD-coded flags from 02 (whole admission, untimed; a missing code counts as 0).
+# Chronic conditions, so taken as present before treatment.
+Z_comorb <- c("diabetes", "ckd", "heart_failure", "hypertension", "copd", "cancer")
+Z_extra <- c(Z_admit, Z_comorb, Z_sev)
+Z_vars  <- c(Z_demo, Z_extra)
+
+# Numeric version of Z for XGBoost: factors one-hot encoded (first level dropped);
+# NA values are kept (na.pass). Column names are made syntactic.
+make_z <- function(df) {
+  f <- reformulate(Z_vars)
+  m <- model.matrix(f, model.frame(f, df, na.action = na.pass))[, -1, drop = FALSE]
+  z <- as.data.table(m)
+  setnames(z, make.names(names(z)))
+  z
+}
+
+# Version A (missing values kept): all patients. XGBoost handles NA itself (see text above).
+z <- make_z(dat)
+x <- dat[[X]]
+y <- dat[[Y]]
+Z <- names(z)
+
+# Version B (complete cases): only patients with every variable in Z_vars observed.
+dat_cc <- dat |> filter(if_all(all_of(Z_vars), \(v) !is.na(v)))
+z_cc <- make_z(dat_cc)
+x_cc <- dat_cc[[X]]
+y_cc <- dat_cc[[Y]]
+
+cat("Columns in Z (", length(Z), "):", paste(Z, collapse = ", "), "\n")
+print(kable(bind_rows(
+        dat    |> count(X_vanco) |> mutate(version = "A: missing values kept"),
+        dat_cc |> count(X_vanco) |> mutate(version = "B: complete cases")) |>
+        pivot_wider(names_from = X_vanco, values_from = n, names_prefix = "n_X_vanco_"),
+      caption = "Patients in each analysis version"))
+
+# Missing values and means of the severity variables by treatment (version A)
+print(kable(dat |> group_by(X_vanco) |>
+              summarise(across(all_of(Z_sev), \(v) round(100 * mean(is.na(v)), 1))) |>
+              pivot_longer(-X_vanco, names_to = "variable", values_to = "pct_missing") |>
+              pivot_wider(names_from = X_vanco, values_from = pct_missing, names_prefix = "pct_missing_X_vanco_"),
+      caption = "Missing severity values (%) by treatment"))
+print(kable(dat |> group_by(X_vanco) |>
+              summarise(across(all_of(Z_sev), \(v) round(mean(v, na.rm = TRUE), 1))) |>
+              pivot_longer(-X_vanco, names_to = "variable", values_to = "mean") |>
+              pivot_wider(names_from = X_vanco, values_from = mean, names_prefix = "mean_X_vanco_"),
+      caption = "Mean baseline severity by treatment (observed values)"))
+
+# Distribution of each categorical variable in Z by treatment (balance before adjustment)
+for (v in setdiff(c(Z_demo, Z_admit), "age")) {
+  print(kable(dat |> count(X_vanco, .data[[v]]) |>
+                group_by(X_vanco) |> mutate(pct = round(100 * n / sum(n), 1)) |>
+                select(-n) |>
+                pivot_wider(names_from = X_vanco, values_from = pct, names_prefix = "pct_X_vanco_"),
+        caption = paste(v, "by treatment (%)")))
+}
+print(kable(dat |> group_by(X_vanco) |>
+              summarise(across(all_of(Z_comorb), \(v) round(100 * mean(v), 1))) |>
+              pivot_longer(-X_vanco, names_to = "comorbidity", values_to = "pct") |>
+              pivot_wider(names_from = X_vanco, values_from = pct, names_prefix = "pct_X_vanco_"),
+      caption = "Comorbidity prevalence (%) by treatment"))
+print(kable(dat |> group_by(X_vanco) |>
+              summarise(mean_age = round(mean(age), 1), sd_age = round(sd(age), 1)),
+      caption = "Age by treatment"))
+```

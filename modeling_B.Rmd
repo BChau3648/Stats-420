@@ -1,0 +1,404 @@
+---
+title: "04B - Modeling (version B: complete cases)"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r run-rmd-helper, include=FALSE}
+# Run the R chunks of another .Rmd file in the global environment
+# (skips chunks marked eval=FALSE). Used instead of source(), which only runs plain .R files.
+run_rmd <- function(path, envir = globalenv()) {
+  lines  <- readLines(path, warn = FALSE)
+  starts <- grep("^```\\{r", lines)
+  ends   <- grep("^```\\s*$", lines)
+  for (s in starts) {
+    e <- min(ends[ends > s])
+    if (grepl("eval\\s*=\\s*FALSE", lines[s])) next
+    if (e > s + 1) eval(parse(text = lines[(s + 1):(e - 1)]), envir = envir)
+  }
+  invisible(path)
+}
+```
+
+Estimation on **version B** (complete cases: patients with every variable in Z
+observed). Runs `modeling.Rmd` (sections 1-5) first, then sections 6-12 as in vignette 04.
+The same analysis on all patients with missing values kept is in `modeling_A.Rmd`; both
+files use the same section numbers.
+
+
+## 0. Data
+
+```{r load-modeling-data, results="hide", message=FALSE, warning=FALSE}
+# Sections 1-5 of modeling.Rmd: cohort, X, Y, Z and both data versions (A and B).
+# Its tables are hidden here (see modeling.pdf for them).
+invisible(capture.output(
+  run_rmd(if (file.exists("modeling.Rmd")) "modeling.Rmd" else "Code/modeling.Rmd")))
+```
+
+```{r use-version-B}
+# From here on, dat / z / x / y refer to version B, so sections 6-12 read the same as in
+# modeling_A.Rmd.
+dat <- dat_cc
+z   <- z_cc
+x   <- x_cc
+y   <- y_cc
+
+cat("Version B patients:", nrow(dat), "(treated", sum(x == 1), "/ untreated", sum(x == 0), ")\n")
+```
+
+## 4b. TV in version B
+
+The crude difference in 30-day mortality in the complete cases (compare with the TV for
+all patients in `modeling.Rmd` section 4).
+
+```{r tv-b}
+TV <- mean(y[x == 1]) - mean(y[x == 0])
+print(kable(dat |> group_by(X_vanco) |>
+              summarise(n = n(), deaths = sum(Y_death), pct_death = round(100 * mean(Y_death), 1)),
+      caption = "30-day mortality, version B (complete cases)"))
+cat("TV (version B):", pct(TV), "\n")
+```
+
+## 6. A: Inverse propensity weighting (IPW)
+
+Decisions (2026-12-02): estimand = **ATE**; propensity model fitted on **version B**
+(complete cases), chosen because in version A missing labs nearly determine treatment
+(see `modeling_A.Rmd`, section 6). Learner = XGBoost (`cv_xgb()`, as in version A).
+Weight form = **Horvitz-Thompson**, with the Hajek version as a check. No trimming
+(2026-12-02): on version B no patient has pi below 0.05 or above 0.95, so only the
+vignette's clipping to [0.001, 0.999] is applied. Confidence interval: nonparametric
+bootstrap that refits the propensity model in every resample (see 6.2).
+
+### 6.1 Propensity score and overlap
+
+The propensity score pi(Z) = P(X_vanco = 1 | Z) is fitted with `cv_xgb()` on the
+version B patients and clipped to [0.001, 0.999] with `clip01()` (as in the vignette). The
+histogram shows pi by treatment group: for positivity, both groups should cover the same
+range, with few patients near 0 or 1. The weights are 1 / pi for treated and
+1 / (1 - pi) for untreated patients; very large weights flag patients with poor overlap.
+
+```{r propensity}
+xgb_x_z <- cv_xgb(z, x)
+pi <- clip01(pred_xgb(xgb_x_z, z))
+
+# Overlap: distribution of the propensity score by treatment group
+ggplot(data.frame(pi = pi, group = factor(x, levels = c(0, 1),
+                                          labels = c("Other antibiotics only (X = 0)",
+                                                     "Vancomycin + other (X = 1)"))),
+       aes(x = pi, fill = group)) +
+  geom_histogram(binwidth = 0.02, boundary = 0, alpha = 0.6, position = "identity") +
+  scale_x_continuous(limits = c(0, 1)) +
+  labs(x = "Propensity score P(vancomycin | Z)", y = "Patients", fill = NULL,
+       title = "Propensity score overlap") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+# Summary of pi by group, and how many patients are near 0 or 1
+print(kable(data.frame(pi = pi, X_vanco = x) |>
+              group_by(X_vanco) |>
+              summarise(n = n(), min = round(min(pi), 3), p01 = round(quantile(pi, 0.01), 3),
+                        median = round(median(pi), 3), p99 = round(quantile(pi, 0.99), 3),
+                        max = round(max(pi), 3),
+                        n_below_0.05 = sum(pi < 0.05), n_above_0.95 = sum(pi > 0.95)),
+      caption = "Propensity score by treatment group"))
+
+# IPW weights: 1 / pi (treated), 1 / (1 - pi) (untreated)
+w <- ifelse(x == 1, 1 / pi, 1 / (1 - pi))
+print(kable(data.frame(w = w, X_vanco = x) |>
+              group_by(X_vanco) |>
+              summarise(mean = round(mean(w), 2), median = round(median(w), 2),
+                        p99 = round(quantile(w, 0.99), 1), max = round(max(w), 1),
+                        n_over_20 = sum(w > 20)),
+      caption = "IPW weights by treatment group"))
+```
+
+### 6.2 IPW estimate
+
+The Horvitz-Thompson (HT) estimate is the vignette's IPW formula,
+mean(x * y / pi - (1 - x) * y / (1 - pi)). The Hajek version divides each group's
+weighted sum by the sum of its weights instead of by n, so the weights in each group
+add up to 1; if the two estimates are close, the weights are well behaved.
+
+Confidence interval: 200 bootstrap resamples of the patients. Unlike the vignette, which
+reuses the same pi in every resample, the propensity model is refitted in each resample
+so the CI also reflects the uncertainty in pi. The switch `boot_cv` sets how each refit
+picks its number of boosting rounds: `TRUE` re-runs the 5-fold CV inside every resample
+(the full model-selection step, slower); `FALSE` reuses the number chosen by CV for the
+main fit (faster). The default is `FALSE`: with CV inside the loop, a resample repeats
+patients, so copies of the same patient land in both the training and test folds, CV picks
+far too many rounds (102-168 vs 7 for the main fit in a test run), the refits overfit, and
+the interval comes out lopsided. The interval is the vignette's reverse-percentile form:
+[2 * est - q97.5, 2 * est - q2.5].
+
+```{r ipw}
+# IPW estimators of the ATE
+ipw_ht <- function(x, y, pi) mean(x * y / pi - (1 - x) * y / (1 - pi))
+ipw_hajek <- function(x, y, pi) {
+  w1 <- x / pi
+  w0 <- (1 - x) / (1 - pi)
+  sum(w1 * y) / sum(w1) - sum(w0 * y) / sum(w0)
+}
+
+ATE_ipw   <- ipw_ht(x, y, pi)
+ATE_hajek <- ipw_hajek(x, y, pi)
+
+# Bootstrap: refit the propensity model in each resample.
+# boot_cv = TRUE: choose the number of rounds by CV in every resample (cv_xgb);
+# boot_cv = FALSE: reuse the main fit's number of rounds (xgb.train, no CV). Default: CV
+# inside a resample overfits, because duplicated patients fall in both train and test folds.
+boot_cv  <- FALSE
+n_rounds <- if (exists("xgb.get.num.boosted.rounds")) xgb.get.num.boosted.rounds(xgb_x_z) else xgb_x_z$niter
+params   <- list(objective = "binary:logistic", eval_metric = "logloss")
+z_mat    <- as.matrix(z)
+n_boot   <- 200
+
+set.seed(69)
+t_start <- Sys.time()
+boot_ipw <- t(replicate(n_boot, {
+  idx  <- sample(length(y), replace = TRUE)
+  z_b  <- z_mat[idx, , drop = FALSE]
+  mod  <- if (boot_cv) cv_xgb(z_b, x[idx]) else
+            xgb.train(params = params, nrounds = n_rounds, data = xgb.DMatrix(z_b, label = x[idx]))
+  pi_b <- clip01(predict(mod, z_b))
+  c(ht = ipw_ht(x[idx], y[idx], pi_b), hajek = ipw_hajek(x[idx], y[idx], pi_b))
+}))
+cat("Bootstrap:", n_boot, "resamples,",
+    if (boot_cv) "rounds chosen by CV in each" else paste(n_rounds, "rounds each"), "-",
+    round(as.numeric(difftime(Sys.time(), t_start, units = "mins")), 1), "minutes\n")
+
+# Reverse-percentile CIs (as in the vignette)
+ci_ipw   <- 2 * ATE_ipw   - quantile(boot_ipw[, "ht"],    c(0.975, 0.025))
+ci_hajek <- 2 * ATE_hajek - quantile(boot_ipw[, "hajek"], c(0.975, 0.025))
+
+cat("ATE (IPW, Horvitz-Thompson): "); report_estimate(ATE_ipw, ci_ipw)
+cat("ATE (IPW, Hajek check):      "); report_estimate(ATE_hajek, ci_hajek)
+
+print(kable(data.frame(
+  estimator = c("TV (crude difference)", "IPW: Horvitz-Thompson", "IPW: Hajek"),
+  estimate  = pct(c(TV, ATE_ipw, ATE_hajek)),
+  ci_lower  = c(NA, pct(ci_ipw[1]), pct(ci_hajek[1])),
+  ci_upper  = c(NA, pct(ci_ipw[2]), pct(ci_hajek[2])),
+  boot_sd   = c(NA, pct(sd(boot_ipw[, "ht"]), 2), pct(sd(boot_ipw[, "hajek"]), 2))),
+  caption = "ATE of vancomycin on 30-day mortality (version B), IPW"))
+```
+
+### 6.3 Covariate balance
+
+If the weights work, every variable in Z should have about the same mean in both groups
+after weighting. The standardized mean difference (SMD) is
+(mean in treated - mean in untreated) / sqrt((var treated + var untreated) / 2), using
+the unweighted variances in both cases so that before and after are on the same scale.
+A common rule of thumb is |SMD| < 0.1 for good balance.
+
+```{r positivity}
+# Weighted mean of each Z column within one treatment group
+wmean <- function(v, w) sum(w * v) / sum(w)
+
+balance <- rbindlist(lapply(names(z), function(v) {
+  z1 <- z[[v]][x == 1]; z0 <- z[[v]][x == 0]
+  s  <- sqrt((var(z1) + var(z0)) / 2)
+  if (s == 0) s <- 1
+  data.table(variable = v,
+             smd_before = (mean(z1) - mean(z0)) / s,
+             smd_after  = (wmean(z1, w[x == 1]) - wmean(z0, w[x == 0])) / s)
+}))
+
+# Love plot: |SMD| for each variable, before and after weighting
+ggplot(melt(balance, id.vars = "variable", variable.name = "when", value.name = "smd"),
+       aes(x = abs(smd), y = reorder(variable, abs(smd)), colour = when)) +
+  geom_point() +
+  geom_vline(xintercept = 0.1, linetype = "dashed") +
+  scale_colour_discrete(labels = c("Before weighting", "After weighting")) +
+  labs(x = "|Standardized mean difference|", y = NULL, colour = NULL,
+       title = "Covariate balance (version B)") +
+  theme_minimal() +
+  theme(legend.position = "bottom", axis.text.y = element_text(size = 6))
+
+cat("Variables with |SMD| > 0.1: before", sum(abs(balance$smd_before) > 0.1),
+    "/ after", sum(abs(balance$smd_after) > 0.1), "of", nrow(balance), "\n")
+print(kable(balance[order(-abs(smd_before))][, lapply(.SD, \(v) if (is.numeric(v)) round(v, 3) else v)],
+      caption = "Standardized mean differences before and after IPW weighting"))
+```
+
+## 7. B: Outcome regression
+
+Outcome regression (g-computation) models the outcome instead of the treatment. Fit
+mu(x, z) = P(Y_death = 1 | X = x, Z = z), then predict for every patient twice: once
+with X set to 1 (mu1) and once with X set to 0 (mu0). The ATE estimate is the average of
+mu1 - mu0 over all patients. It relies on the outcome model being right, while IPW relies
+on the propensity model being right; section 8 (AIPW) combines the two.
+
+Same conventions as section 6: version B data, 200 bootstrap resamples with seed 69, and
+reverse-percentile CIs. In each resample the model is refitted (XGBoost with the main
+fit's number of rounds, as in 6.2; the GLM is simply refitted).
+
+```{r or-helpers}
+# Reverse-percentile bootstrap CI (as in the vignette and section 6.2)
+boot_ci <- function(est, draws) 2 * est - quantile(draws, c(0.975, 0.025))
+
+# Data for the outcome models: Z plus the treatment column "X"
+zx     <- cbind(z, X = x)
+zx_mat <- as.matrix(zx)
+```
+
+### 7.1 XGBoost regression estimate
+
+```{r or-xgb}
+xgb_y_xz <- cv_xgb(zx, y)
+mu1_xgb  <- pred_xgb(xgb_y_xz, zx, do_x = 1)
+mu0_xgb  <- pred_xgb(xgb_y_xz, zx, do_x = 0)
+ATE_or_xgb <- mean(mu1_xgb - mu0_xgb)
+
+# Bootstrap: refit with the main fit's number of rounds (no CV inside the loop; see 6.2)
+n_rounds_y <- if (exists("xgb.get.num.boosted.rounds")) xgb.get.num.boosted.rounds(xgb_y_xz) else xgb_y_xz$niter
+x_col <- which(colnames(zx_mat) == "X")
+
+set.seed(69)
+t_start <- Sys.time()
+boot_or_xgb <- replicate(n_boot, {
+  idx <- sample(length(y), replace = TRUE)
+  m_b <- zx_mat[idx, , drop = FALSE]
+  mod <- xgb.train(params = params, nrounds = n_rounds_y, data = xgb.DMatrix(m_b, label = y[idx]))
+  m1 <- m_b; m1[, x_col] <- 1
+  m0 <- m_b; m0[, x_col] <- 0
+  mean(predict(mod, m1) - predict(mod, m0))
+})
+cat("Bootstrap:", n_boot, "resamples,", n_rounds_y, "rounds each -",
+    round(as.numeric(difftime(Sys.time(), t_start, units = "mins")), 1), "minutes\n")
+
+ci_or_xgb <- boot_ci(ATE_or_xgb, boot_or_xgb)
+cat("ATE (outcome regression, XGBoost): "); report_estimate(ATE_or_xgb, ci_or_xgb)
+```
+
+### 7.2 Logistic GLM regression estimate
+
+A logistic regression of Y on X and every column of Z (main effects only, no
+interactions), standardized over Z the same way: predict with X = 1 and X = 0 for every
+patient and average the difference. Version B has no missing values, so the GLM can use
+all of its patients. Note that the coefficient on X is a conditional log-odds ratio, not
+the ATE; the ATE comes from the averaged predictions.
+
+```{r or-glm}
+glm_y_xz <- glm(Y ~ ., data = cbind(zx, Y = y), family = binomial())
+glm_ate <- function(mod, newdata) {
+  mean(predict(mod, transform(newdata, X = 1), type = "response") -
+       predict(mod, transform(newdata, X = 0), type = "response"))
+}
+ATE_or_glm <- glm_ate(glm_y_xz, zx)
+
+set.seed(69)
+boot_or_glm <- replicate(n_boot, {
+  idx <- sample(length(y), replace = TRUE)
+  d_b <- zx[idx]
+  glm_ate(glm(Y ~ ., data = cbind(d_b, Y = y[idx]), family = binomial()), d_b)
+})
+
+ci_or_glm <- boot_ci(ATE_or_glm, boot_or_glm)
+cat("ATE (outcome regression, logistic GLM): "); report_estimate(ATE_or_glm, ci_or_glm)
+cat("GLM coefficient on X (conditional log-odds ratio):", round(coef(glm_y_xz)[["X"]], 3), "\n")
+
+print(kable(data.frame(
+  estimator = c("TV (crude difference)", "IPW: Horvitz-Thompson",
+                "Outcome regression: XGBoost", "Outcome regression: logistic GLM"),
+  estimate  = pct(c(TV, ATE_ipw, ATE_or_xgb, ATE_or_glm)),
+  ci_lower  = c(NA, pct(ci_ipw[1]), pct(ci_or_xgb[1]), pct(ci_or_glm[1])),
+  ci_upper  = c(NA, pct(ci_ipw[2]), pct(ci_or_xgb[2]), pct(ci_or_glm[2]))),
+  caption = "ATE of vancomycin on 30-day mortality (version B): IPW and outcome regression"))
+```
+
+### 7.3 Negative example: adding a post-treatment variable (optional, skipped for now)
+
+Skipped for now (2026-12-02). In vignette 04 this is a teaching example: refitting the
+outcome model with a variable that vancomycin itself affects (a mediator) shows how
+adjusting for post-treatment variables biases the estimate. Nothing later in the file
+depends on it.
+
+```{r or-mediator, eval=FALSE}
+# OPTIONAL: refit with a variable measured after vancomycin starts, compare in a table
+```
+
+## 8. C: Augmented inverse propensity weighting (AIPW)
+
+AIPW combines the two models. For each patient it starts from the outcome-model
+prediction mu1 - mu0 (section 7.1) and adds an IPW-weighted correction for that model's
+error in the patient's own treatment group:
+
+psi = mu1 - mu0 + x * (y - mu1) / pi - (1 - x) * (y - mu0) / (1 - pi)
+
+The ATE estimate is mean(psi). It is "doubly robust": consistent if either the
+propensity model (section 6) or the outcome model (section 7.1) is right. Both nuisance
+models are the XGBoost fits already made (pi from 6.1, mu1 / mu0 from 7.1), fitted on
+the same patients they are evaluated on; section 9 removes that by cross-fitting.
+
+CI: the same 200-resample bootstrap as before (seed 69), refitting both models in every
+resample with their main fits' numbers of rounds, reverse-percentile interval. The
+standard error from the score, sd(psi) / sqrt(n), is printed alongside for reference;
+without cross-fitting it can be too small.
+
+```{r aipw}
+aipw_score <- function(x, y, pi, mu1, mu0) {
+  mu1 - mu0 + x * (y - mu1) / pi - (1 - x) * (y - mu0) / (1 - pi)
+}
+
+psi_aipw <- aipw_score(x, y, pi, mu1_xgb, mu0_xgb)
+ATE_aipw <- mean(psi_aipw)
+se_aipw  <- sd(psi_aipw) / sqrt(length(psi_aipw))
+
+# Bootstrap: refit the propensity and outcome models in each resample (fixed rounds)
+set.seed(69)
+t_start <- Sys.time()
+boot_aipw <- replicate(n_boot, {
+  idx  <- sample(length(y), replace = TRUE)
+  z_b  <- z_mat[idx, , drop = FALSE]
+  zx_b <- zx_mat[idx, , drop = FALSE]
+  mod_x <- xgb.train(params = params, nrounds = n_rounds,   data = xgb.DMatrix(z_b,  label = x[idx]))
+  mod_y <- xgb.train(params = params, nrounds = n_rounds_y, data = xgb.DMatrix(zx_b, label = y[idx]))
+  pi_b <- clip01(predict(mod_x, z_b))
+  m1 <- zx_b; m1[, x_col] <- 1
+  m0 <- zx_b; m0[, x_col] <- 0
+  mean(aipw_score(x[idx], y[idx], pi_b, predict(mod_y, m1), predict(mod_y, m0)))
+})
+cat("Bootstrap:", n_boot, "resamples -",
+    round(as.numeric(difftime(Sys.time(), t_start, units = "mins")), 1), "minutes\n")
+
+ci_aipw <- boot_ci(ATE_aipw, boot_aipw)
+cat("ATE (AIPW, bootstrap CI):  "); report_estimate(ATE_aipw, ci_aipw)
+cat("ATE (AIPW, score-based CI): "); report_estimate(ATE_aipw, ATE_aipw + c(-1, 1) * qnorm(0.975) * se_aipw)
+
+print(kable(data.frame(
+  estimator = c("TV (crude difference)", "IPW: Horvitz-Thompson",
+                "Outcome regression: XGBoost", "Outcome regression: logistic GLM", "AIPW"),
+  estimate  = pct(c(TV, ATE_ipw, ATE_or_xgb, ATE_or_glm, ATE_aipw)),
+  ci_lower  = c(NA, pct(ci_ipw[1]), pct(ci_or_xgb[1]), pct(ci_or_glm[1]), pct(ci_aipw[1])),
+  ci_upper  = c(NA, pct(ci_ipw[2]), pct(ci_or_xgb[2]), pct(ci_or_glm[2]), pct(ci_aipw[2]))),
+  caption = "ATE of vancomycin on 30-day mortality (version B): estimates so far"))
+```
+
+## 9. D: Cross-fitted AIPW (DML)
+
+```{r dml, eval=FALSE}
+# TODO: K-fold cross-fitting of the nuisance models; Wald CI from the score
+```
+
+## 10. Comparison of estimates
+
+```{r comparison, eval=FALSE}
+# TODO: one table with TV, IPW, OR (XGB, GLM), AIPW, DML and their CIs
+```
+
+## 11. Sensitivity analysis
+
+```{r sensitivity, eval=FALSE}
+# TODO: sensitivity to unobserved confounding (vignette 10)
+```
+
+## 12. Heterogeneity (CATE)
+
+```{r cate, eval=FALSE}
+# TODO: effect by subgroup (optional)
+```

@@ -1,0 +1,81 @@
+---
+title: "01 - DuckDB connection, table views and helper functions"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Sourced automatically by every script below. Reads the CSVs in Data/Project-specific data
+(and a few tables from Data/miiv/mimiciv-3.1) without loading them into memory.
+Filtered extracts are cached as Parquet in Data/cache/; delete a file there to rebuild it.
+
+```{r}
+# install.packages(c("duckdb", "DBI", "dplyr", "tidyr", "knitr"))
+library(DBI)
+library(duckdb)
+library(dplyr)
+library(tidyr)
+library(knitr)
+
+# Works whether the working directory is the project folder or Code/
+proj_dir  <- normalizePath(if (dir.exists("Data")) "." else "..", winslash = "/")
+psd_dir   <- file.path(proj_dir, "Data", "Project-specific data")
+raw_dir   <- file.path(proj_dir, "Data", "miiv", "mimiciv-3.1")
+cache_dir <- file.path(proj_dir, "Data", "cache")
+dir.create(cache_dir, showWarnings = FALSE)
+
+con <- dbConnect(duckdb())
+invisible(dbExecute(con, sprintf("SET temp_directory = '%s/tmp'", cache_dir)))
+invisible(dbExecute(con, "SET memory_limit = '8GB'"))  # lower if you have < 16 GB RAM
+
+# Register each file as a view. Every column is read as text and cast where used,
+# which avoids type-guessing errors on the large files.
+csv_view <- function(name, path) {
+  invisible(dbExecute(con, sprintf(
+    "CREATE OR REPLACE VIEW %s AS SELECT * FROM read_csv('%s', header = true, all_varchar = true)",
+    name, path)))
+}
+for (t in c("admissions", "patients", "diagnoses_icd", "chartevents", "labevents",
+            "inputevents", "emar", "emar_detail", "prescriptions", "pharmacy")) {
+  csv_view(t, file.path(psd_dir, paste0(t, ".csv")))
+}
+csv_view("icustays",        file.path(raw_dir, "icu/icustays.csv.gz"))
+csv_view("outputevents",    file.path(raw_dir, "icu/outputevents.csv.gz"))
+csv_view("d_items",         file.path(raw_dir, "icu/d_items.csv.gz"))
+csv_view("d_labitems",      file.path(raw_dir, "hosp/d_labitems.csv.gz"))
+csv_view("d_icd_diagnoses", file.path(raw_dir, "hosp/d_icd_diagnoses.csv.gz"))
+
+q <- function(sql) dbGetQuery(con, sql)
+
+# Run a query once, save the result as Parquet, and reuse that file on later runs.
+# Delete the .parquet file in Data/cache to force a rebuild.
+cached <- function(name, sql) {
+  f <- file.path(cache_dir, paste0(name, ".parquet"))
+  if (!file.exists(f)) {
+    dbExecute(con, sprintf("COPY (%s) TO '%s' (FORMAT parquet)", sql, f))
+  }
+  invisible(dbExecute(con, sprintf(
+    "CREATE OR REPLACE VIEW %s AS SELECT * FROM read_parquet('%s')", name, f)))
+}
+
+# Summary statistics for a long table with columns `variable` and `value`
+summarise_long <- function(tbl, id) q(sprintf("
+  SELECT variable,
+         COUNT(*)                           AS n_obs,
+         COUNT(DISTINCT %s)                 AS n_ids,
+         ROUND(AVG(value), 2)               AS mean,
+         ROUND(STDDEV(value), 2)            AS sd,
+         ROUND(quantile_cont(value, 0.01), 2) AS p01,
+         ROUND(median(value), 2)            AS median,
+         ROUND(quantile_cont(value, 0.99), 2) AS p99
+  FROM %s GROUP BY variable ORDER BY variable", id, tbl))
+
+# Re-register every table already cached, so later scripts can run on their own
+for (f in list.files(cache_dir, pattern = "\\.parquet$", full.names = TRUE)) {
+  invisible(dbExecute(con, sprintf("CREATE OR REPLACE VIEW %s AS SELECT * FROM read_parquet('%s')",
+                                   sub("\\.parquet$", "", basename(f)), f)))
+}
+```
+

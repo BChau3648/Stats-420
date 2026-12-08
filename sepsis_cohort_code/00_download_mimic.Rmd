@@ -1,0 +1,50 @@
+---
+title: "00 - Download MIMIC-IV with ricu (one-time)"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Run once, interactively. Needs approved PhysioNet access and these lines in ~/.Renviron:
+    RICU_PHYSIONET_USER, RICU_PHYSIONET_PASS, RICU_DATA_PATH
+
+The raw data was eventually downloaded with download_mimic.py; this script is kept
+for the ricu import (needed for ricu concepts such as sofa and sep3).
+
+The download chunk is set to `eval=FALSE` so knitting does not re-download; run it
+interactively (or set `eval=TRUE`) the first time.
+
+```{r download, eval=FALSE}
+#install.packages("ricu")
+library(ricu)
+
+# Credentials and data path come from ~/.Renviron:
+#   RICU_PHYSIONET_USER, RICU_PHYSIONET_PASS, RICU_DATA_PATH
+stopifnot(nzchar(Sys.getenv("RICU_DATA_PATH")),
+          nzchar(Sys.getenv("RICU_PHYSIONET_USER")),
+          nzchar(Sys.getenv("RICU_PHYSIONET_PASS")))
+dir.create(Sys.getenv("RICU_DATA_PATH"), showWarnings = FALSE, recursive = TRUE)
+
+# Download raw MIMIC-IV ("miiv") from PhysioNet, then convert to ricu's format
+download_src("miiv", data_dir = src_data_dir("miiv"),
+             user = Sys.getenv("RICU_PHYSIONET_USER"),
+             pass = Sys.getenv("RICU_PHYSIONET_PASS"))
+import_src("miiv", data_dir = src_data_dir("miiv"))
+```
+
+### Check the ricu import and load example concepts
+
+```{r}
+library(ricu)
+attach_src("miiv")
+
+# Sanity check: should be TRUE once download + import succeeded
+print(is_data_avail("miiv"))
+
+# Example: concepts used in the obesity paradox analysis
+dat <- load_concepts(c("bmi", "age", "sex", "sofa", "death"), "miiv")
+print(head(dat))
+```
+

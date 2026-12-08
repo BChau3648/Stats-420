@@ -1,0 +1,158 @@
+---
+title: "04A - Modeling (version A: missing values kept)"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r run-rmd-helper, include=FALSE}
+# Run the R chunks of another .Rmd file in the global environment
+# (skips chunks marked eval=FALSE). Used instead of source(), which only runs plain .R files.
+run_rmd <- function(path, envir = globalenv()) {
+  lines  <- readLines(path, warn = FALSE)
+  starts <- grep("^```\\{r", lines)
+  ends   <- grep("^```\\s*$", lines)
+  for (s in starts) {
+    e <- min(ends[ends > s])
+    if (grepl("eval\\s*=\\s*FALSE", lines[s])) next
+    if (e > s + 1) eval(parse(text = lines[(s + 1):(e - 1)]), envir = envir)
+  }
+  invisible(path)
+}
+```
+
+Estimation on **version A** (missing values kept, all patients). Runs `modeling.Rmd`
+(sections 1-5) first, then sections 6-12 as in vignette 04. The same analysis on the
+complete cases is in `modeling_B.Rmd`; both files use the same section numbers.
+
+
+## 0. Data
+
+```{r load-modeling-data, results="hide", message=FALSE, warning=FALSE}
+# Sections 1-5 of modeling.Rmd: cohort, X, Y, Z and both data versions (A and B).
+# Its tables are hidden here (see modeling.pdf for them).
+invisible(capture.output(
+  run_rmd(if (file.exists("modeling.Rmd")) "modeling.Rmd" else "Code/modeling.Rmd")))
+```
+
+## 6. A: Inverse propensity weighting (IPW)
+
+Decisions (2026-12-02): estimand = **ATE**; propensity model = XGBoost on version A
+(missing values kept, all patients); weight form = **Horvitz-Thompson** (the vignette's
+estimator), with the normalized (Hajek) version shown alongside as a check. Trimming and
+the bootstrap CI are still to be decided.
+
+Known issue (2026-12-02): about 870 treated patients get pi > 0.95. The baseline window
+for treated patients ends at the first vancomycin dose, so early-treated patients often
+have no labs, and the model learns "labs missing => treated". The propensity model is
+therefore fitted on version B instead (see `modeling_B.Rmd`); this file is kept for
+comparison.
+
+### 6.1 Propensity score and overlap
+
+The propensity score pi(Z) = P(X_vanco = 1 | Z) is fitted with `cv_xgb()` on all
+patients and clipped to [0.001, 0.999] with `clip01()` (as in the vignette). The
+histogram shows pi by treatment group: for positivity, both groups should cover the same
+range, with few patients near 0 or 1. The weights are 1 / pi for treated and
+1 / (1 - pi) for untreated patients; very large weights flag patients with poor overlap.
+
+```{r propensity}
+xgb_x_z <- cv_xgb(z, x)
+pi <- clip01(pred_xgb(xgb_x_z, z))
+
+# Overlap: distribution of the propensity score by treatment group
+ggplot(data.frame(pi = pi, group = factor(x, levels = c(0, 1),
+                                          labels = c("Other antibiotics only (X = 0)",
+                                                     "Vancomycin + other (X = 1)"))),
+       aes(x = pi, fill = group)) +
+  geom_histogram(binwidth = 0.02, boundary = 0, alpha = 0.6, position = "identity") +
+  scale_x_continuous(limits = c(0, 1)) +
+  labs(x = "Propensity score P(vancomycin | Z)", y = "Patients", fill = NULL,
+       title = "Propensity score overlap") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+# Summary of pi by group, and how many patients are near 0 or 1
+print(kable(data.frame(pi = pi, X_vanco = x) |>
+              group_by(X_vanco) |>
+              summarise(n = n(), min = round(min(pi), 3), p01 = round(quantile(pi, 0.01), 3),
+                        median = round(median(pi), 3), p99 = round(quantile(pi, 0.99), 3),
+                        max = round(max(pi), 3),
+                        n_below_0.05 = sum(pi < 0.05), n_above_0.95 = sum(pi > 0.95)),
+      caption = "Propensity score by treatment group"))
+
+# IPW weights: 1 / pi (treated), 1 / (1 - pi) (untreated)
+w <- ifelse(x == 1, 1 / pi, 1 / (1 - pi))
+print(kable(data.frame(w = w, X_vanco = x) |>
+              group_by(X_vanco) |>
+              summarise(mean = round(mean(w), 2), median = round(median(w), 2),
+                        p99 = round(quantile(w, 0.99), 1), max = round(max(w), 1),
+                        n_over_20 = sum(w > 20)),
+      caption = "IPW weights by treatment group"))
+```
+
+### 6.2 IPW estimate
+
+```{r ipw, eval=FALSE}
+# TODO: ATE_ipw (Horvitz-Thompson) = mean(x * y / pi - (1 - x) * y / (1 - pi));
+#       Hajek check = weighted mean of y in each group; bootstrap CI (method still to decide)
+```
+
+```{r positivity, eval=FALSE}
+# TODO: covariate balance (standardized differences) before and after weighting;
+#       trimming sensitivity check if the overlap plot shows a problem
+```
+
+## 7. B: Outcome regression
+
+### 7.1 XGBoost regression estimate
+
+```{r or-xgb, eval=FALSE}
+# TODO: fit E[Y | X, Z]; predict mu1 (X = 1) and mu0 (X = 0) for everyone; mean(mu1 - mu0)
+```
+
+### 7.2 Logistic GLM regression estimate
+
+```{r or-glm, eval=FALSE}
+# TODO: glm(Y ~ X + Z, family = binomial()); standardize over Z
+```
+
+### 7.3 Negative example: adding a post-treatment variable
+
+```{r or-mediator, eval=FALSE}
+# TODO: refit with a variable measured after vancomycin starts, compare in a table
+```
+
+## 8. C: Augmented inverse propensity weighting (AIPW)
+
+```{r aipw, eval=FALSE}
+# TODO: combine pi, mu1, mu0 into the AIPW score; mean = estimate; CI
+```
+
+## 9. D: Cross-fitted AIPW (DML)
+
+```{r dml, eval=FALSE}
+# TODO: K-fold cross-fitting of the nuisance models; Wald CI from the score
+```
+
+## 10. Comparison of estimates
+
+```{r comparison, eval=FALSE}
+# TODO: one table with TV, IPW, OR (XGB, GLM), AIPW, DML and their CIs
+```
+
+## 11. Sensitivity analysis
+
+```{r sensitivity, eval=FALSE}
+# TODO: sensitivity to unobserved confounding (vignette 10)
+```
+
+## 12. Heterogeneity (CATE)
+
+```{r cate, eval=FALSE}
+# TODO: effect by subgroup (optional)
+```

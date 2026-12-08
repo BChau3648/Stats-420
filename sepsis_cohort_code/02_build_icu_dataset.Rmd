@@ -1,0 +1,345 @@
+---
+title: "02 - Build the ICU dataset: load and tabulate all project variables"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r run-rmd-helper, include=FALSE}
+# Run the R chunks of another .Rmd file in the global environment
+# (skips chunks marked eval=FALSE). Used instead of source(), which only runs plain .R files.
+run_rmd <- function(path, envir = globalenv()) {
+  lines  <- readLines(path, warn = FALSE)
+  starts <- grep("^```\\{r", lines)
+  ends   <- grep("^```\\s*$", lines)
+  for (s in starts) {
+    e <- min(ends[ends > s])
+    if (grepl("eval\\s*=\\s*FALSE", lines[s])) next
+    if (e > s + 1) eval(parse(text = lines[(s + 1):(e - 1)]), envir = envir)
+  }
+  invisible(path)
+}
+```
+
+Sections:
+    1. ICU cohort: one row per ICU stay, demographics and outcomes
+    2. Vital signs, lab values and fluid outputs
+    3. Drug exposures
+    4. Comorbidities from ICD diagnosis codes
+    5. Stay-level analysis dataset (saves Data/cache/stay_data.rds)
+
+Every extract is cached as Parquet in Data/cache/, so re-running only rescans
+the raw files for tables whose cache file was deleted.
+
+```{r}
+if (!exists("con") || !DBI::dbIsValid(con)) {
+  run_rmd(if (file.exists("01_setup_duckdb.Rmd")) "01_setup_duckdb.Rmd" else "Code/01_setup_duckdb.Rmd")
+}
+```
+
+## ICU cohort: one row per ICU stay, demographics and outcomes
+
+```{r}
+# One row per ICU stay
+cached("cohort", r"(
+  SELECT CAST(i.stay_id AS BIGINT)    AS stay_id,
+         CAST(i.hadm_id AS BIGINT)    AS hadm_id,
+         CAST(i.subject_id AS BIGINT) AS subject_id,
+         i.first_careunit,
+         CAST(i.intime AS TIMESTAMP)  AS intime,
+         CAST(i.outtime AS TIMESTAMP) AS outtime,
+         TRY_CAST(i.los AS DOUBLE)    AS icu_los_days,
+         p.gender,
+         -- anchor_age is the age in anchor_year; shift it to the admission year
+         CAST(p.anchor_age AS INT) + year(CAST(a.admittime AS TIMESTAMP))
+           - CAST(p.anchor_year AS INT) AS age,
+         a.admission_type,
+         a.insurance,
+         a.race,
+         CAST(a.hospital_expire_flag AS INT) AS death_hosp,
+         CASE WHEN p.dod IS NOT NULL
+               AND CAST(p.dod AS DATE) <= CAST(a.dischtime AS TIMESTAMP) + INTERVAL 365 DAY
+              THEN 1 ELSE 0 END AS death_1yr
+  FROM icustays i
+  JOIN patients   p ON p.subject_id = i.subject_id
+  JOIN admissions a ON a.hadm_id    = i.hadm_id
+)")
+
+cohort <- q("SELECT * FROM cohort")
+cat("ICU stays:", nrow(cohort), "| patients:", n_distinct(cohort$subject_id),
+    "| admissions:", n_distinct(cohort$hadm_id), "\n")
+print(summary(cohort[, c("age", "icu_los_days", "death_hosp", "death_1yr")]))
+```
+
+### Category counts
+
+```{r}
+pct_table <- function(df, var, top = Inf) {
+  out <- df |> count(.data[[var]], sort = TRUE) |>
+    mutate(pct = round(100 * n / sum(n), 1)) |> head(top)
+  cat(kable(out, caption = var), sep = "\n"); cat("\n")
+}
+for (v in c("gender", "admission_type", "insurance", "first_careunit")) pct_table(cohort, v)
+pct_table(cohort, "race", top = 10)
+```
+
+## Vital signs, lab values and fluid outputs
+
+### Vital signs and charted values (chartevents)
+
+```{r}
+cached("vitals", r"(
+  WITH items(itemid, variable) AS (VALUES
+    (220045, 'heart_rate'),      (220210, 'resp_rate'),    (220277, 'spo2'),
+    (220052, 'map_arterial'),    (220181, 'map_noninvasive'),
+    (220050, 'sbp_arterial'),    (220179, 'sbp_noninvasive'),
+    (223762, 'temp_c'),          (223761, 'temp_c'),       -- F converted below
+    (220739, 'gcs_eye'),         (223900, 'gcs_verbal'),   (223901, 'gcs_motor'),
+    (223835, 'fio2'),                                      -- mostly in %
+    (226512, 'weight_kg'),       (226730, 'height_cm'))
+  SELECT CAST(c.stay_id AS BIGINT)       AS stay_id,
+         it.variable,
+         CAST(c.charttime AS TIMESTAMP)  AS charttime,
+         CASE WHEN it.itemid = 223761
+              THEN (TRY_CAST(c.valuenum AS DOUBLE) - 32) * 5 / 9
+              ELSE TRY_CAST(c.valuenum AS DOUBLE) END AS value
+  FROM chartevents c
+  JOIN items it ON CAST(c.itemid AS INT) = it.itemid
+  WHERE TRY_CAST(c.valuenum AS DOUBLE) IS NOT NULL
+)")
+print(kable(summarise_long("vitals", "stay_id"), caption = "Charted values (all measurements)"))
+```
+
+### Laboratory values (labevents)
+
+```{r}
+cached("labs", r"(
+  WITH items(itemid, variable) AS (VALUES
+    (50813, 'lactate'),    (50912, 'creatinine'), (51265, 'platelets'),
+    (50885, 'bilirubin'),  (50821, 'po2'),        (51301, 'wbc'),
+    (51222, 'hemoglobin'), (50983, 'sodium'),     (50971, 'potassium'),
+    (50931, 'glucose'),    (51006, 'bun'))
+  SELECT CAST(l.hadm_id AS BIGINT)      AS hadm_id,
+         it.variable,
+         CAST(l.charttime AS TIMESTAMP) AS charttime,
+         TRY_CAST(l.valuenum AS DOUBLE) AS value
+  FROM labevents l
+  JOIN items it ON CAST(l.itemid AS INT) = it.itemid
+  WHERE l.hadm_id IS NOT NULL
+    AND TRY_CAST(l.valuenum AS DOUBLE) IS NOT NULL
+)")
+print(kable(summarise_long("labs", "hadm_id"), caption = "Lab values (all admissions)"))
+```
+
+### Urine and other outputs (outputevents)
+
+```{r}
+cached("urine_24h", r"(
+  -- Urine output in the first 24 h of each ICU stay (GU irrigant in is subtracted)
+  SELECT c.stay_id,
+         SUM(CASE WHEN CAST(o.itemid AS INT) = 227488 THEN -1 ELSE 1 END
+             * TRY_CAST(o.value AS DOUBLE)) AS urine_24h_ml
+  FROM outputevents o
+  JOIN cohort c ON CAST(o.stay_id AS BIGINT) = c.stay_id
+  WHERE CAST(o.itemid AS INT) IN (226559, 226560, 226561, 226584, 226563, 226564,
+                                  226565, 226567, 226557, 226558, 227488, 227489)
+    AND CAST(o.charttime AS TIMESTAMP) BETWEEN c.intime AND c.intime + INTERVAL 24 HOUR
+  GROUP BY c.stay_id
+)")
+print(kable(q(r"(
+  SELECT d.label, COUNT(*) AS n_obs, COUNT(DISTINCT o.stay_id) AS n_stays,
+         ROUND(median(TRY_CAST(o.value AS DOUBLE)), 1) AS median_ml
+  FROM outputevents o LEFT JOIN d_items d ON d.itemid = o.itemid
+  GROUP BY d.label ORDER BY n_stays DESC LIMIT 15
+)"), caption = "Most common output types"))
+print(summary(q("SELECT urine_24h_ml FROM urine_24h")))
+```
+
+## Drug exposures
+
+### ICU inputs (inputevents)
+
+```{r}
+# Vasopressors / inotropes given in the ICU
+cached("vasopressors", r"(
+  WITH items(itemid, drug) AS (VALUES
+    (221906, 'norepinephrine'), (221289, 'epinephrine'), (222315, 'vasopressin'),
+    (221749, 'phenylephrine'),  (221662, 'dopamine'),    (221653, 'dobutamine'))
+  SELECT CAST(ie.stay_id AS BIGINT)        AS stay_id,
+         it.drug,
+         CAST(ie.starttime AS TIMESTAMP)   AS starttime,
+         CAST(ie.endtime AS TIMESTAMP)     AS endtime,
+         TRY_CAST(ie.amount AS DOUBLE)     AS amount,  ie.amountuom,
+         TRY_CAST(ie.rate AS DOUBLE)       AS rate,    ie.rateuom,
+         TRY_CAST(ie.patientweight AS DOUBLE) AS patientweight
+  FROM inputevents ie
+  JOIN items it ON CAST(ie.itemid AS INT) = it.itemid
+)")
+print(kable(q(r"(
+  SELECT drug,
+         COUNT(DISTINCT stay_id) AS n_stays,
+         ROUND(100.0 * COUNT(DISTINCT stay_id) / (SELECT COUNT(*) FROM cohort), 1) AS pct_icu_stays,
+         COUNT(*) AS n_records,
+         ROUND(median(rate), 3) AS median_rate,
+         mode(rateuom) AS rate_unit
+  FROM vasopressors GROUP BY drug ORDER BY n_stays DESC
+)"), caption = "Vasopressors / inotropes (inputevents)"))
+
+# Most common ICU inputs overall
+cached("inputs_by_item", r"(
+  SELECT d.label, d.category,
+         COUNT(*) AS n_records, COUNT(DISTINCT ie.stay_id) AS n_stays
+  FROM inputevents ie LEFT JOIN d_items d ON d.itemid = ie.itemid
+  GROUP BY d.label, d.category
+)")
+print(kable(q("SELECT * FROM inputs_by_item ORDER BY n_stays DESC LIMIT 20"),
+      caption = "Top 20 ICU inputs (inputevents)"))
+```
+
+### Hospital medications (emar, prescriptions, pharmacy)
+
+```{r}
+# eMAR: medications actually administered on the wards and ICU
+cached("emar_by_med", r"(
+  SELECT medication, event_txt,
+         COUNT(*) AS n_events, COUNT(DISTINCT hadm_id) AS n_admissions
+  FROM emar GROUP BY medication, event_txt
+)")
+print(kable(q(r"(SELECT event_txt, SUM(n_events) AS n_events FROM emar_by_med
+           GROUP BY event_txt ORDER BY n_events DESC LIMIT 10)"),
+      caption = "eMAR event types"))
+print(kable(q(r"(SELECT medication, n_events, n_admissions FROM emar_by_med
+           WHERE event_txt = 'Administered' ORDER BY n_admissions DESC LIMIT 20)"),
+      caption = "Top 20 administered medications (eMAR)"))
+
+cached("emar_detail_summary", r"(
+  SELECT administration_type, route, COUNT(*) AS n
+  FROM emar_detail GROUP BY administration_type, route
+)")
+print(kable(q(r"(SELECT route, SUM(n) AS n FROM emar_detail_summary
+           GROUP BY route ORDER BY n DESC LIMIT 10)"),
+      caption = "Administration routes (eMAR detail)"))
+
+# Prescriptions (orders) and pharmacy dispensing
+cached("rx_by_drug", r"(
+  SELECT drug, route, COUNT(*) AS n_orders, COUNT(DISTINCT hadm_id) AS n_admissions
+  FROM prescriptions GROUP BY drug, route
+)")
+print(kable(q(r"(SELECT drug, SUM(n_orders) AS n_orders FROM rx_by_drug
+           GROUP BY drug ORDER BY n_orders DESC LIMIT 20)"),
+      caption = "Top 20 prescribed drugs"))
+
+# Admissions with a common systemic antibiotic prescribed
+cached("abx_admissions", r"(
+  SELECT DISTINCT CAST(hadm_id AS BIGINT) AS hadm_id
+  FROM prescriptions
+  WHERE regexp_matches(lower(drug),
+    'vancomycin|piperacillin|cefepime|ceftriaxone|meropenem|metronidazole|ciprofloxacin|levofloxacin|azithromycin|cefazolin|ampicillin|linezolid|clindamycin|sulfamethoxazole|doxycycline')
+)")
+
+cached("pharmacy_summary", r"(
+  SELECT frequency, route, COUNT(*) AS n FROM pharmacy GROUP BY frequency, route
+)")
+print(kable(q(r"(SELECT frequency, SUM(n) AS n FROM pharmacy_summary
+           GROUP BY frequency ORDER BY n DESC LIMIT 10)"),
+      caption = "Most common dosing frequencies (pharmacy)"))
+```
+
+## Comorbidities from ICD diagnosis codes
+
+```{r}
+# Flags from ICD-9 and ICD-10 code prefixes
+cached("comorbidities", r"(
+  SELECT CAST(hadm_id AS BIGINT) AS hadm_id,
+    MAX(CASE WHEN (icd_version = '9'  AND icd_code LIKE '250%')
+              OR (icd_version = '10' AND regexp_matches(icd_code, '^E(0[89]|1[013])'))
+             THEN 1 ELSE 0 END) AS diabetes,
+    MAX(CASE WHEN (icd_version = '9'  AND icd_code LIKE '585%')
+              OR (icd_version = '10' AND icd_code LIKE 'N18%')
+             THEN 1 ELSE 0 END) AS ckd,
+    MAX(CASE WHEN (icd_version = '9'  AND icd_code LIKE '428%')
+              OR (icd_version = '10' AND icd_code LIKE 'I50%')
+             THEN 1 ELSE 0 END) AS heart_failure,
+    MAX(CASE WHEN (icd_version = '9'  AND regexp_matches(icd_code, '^40[1-5]'))
+              OR (icd_version = '10' AND regexp_matches(icd_code, '^I1[0-6]'))
+             THEN 1 ELSE 0 END) AS hypertension,
+    MAX(CASE WHEN (icd_version = '9'  AND regexp_matches(icd_code, '^49[126]'))
+              OR (icd_version = '10' AND regexp_matches(icd_code, '^J4[34]'))
+             THEN 1 ELSE 0 END) AS copd,
+    MAX(CASE WHEN (icd_version = '9'  AND regexp_matches(icd_code, '^(1[4-9][0-9]|20[0-8])'))
+              OR (icd_version = '10' AND icd_code LIKE 'C%')
+             THEN 1 ELSE 0 END) AS cancer
+  FROM diagnoses_icd GROUP BY hadm_id
+)")
+
+print(kable(q(r"(
+  SELECT d.icd_version, d.icd_code, t.long_title,
+         COUNT(DISTINCT d.hadm_id) AS n_icu_admissions
+  FROM diagnoses_icd d
+  JOIN (SELECT DISTINCT hadm_id FROM cohort) c ON CAST(d.hadm_id AS BIGINT) = c.hadm_id
+  LEFT JOIN d_icd_diagnoses t ON t.icd_code = d.icd_code AND t.icd_version = d.icd_version
+  GROUP BY d.icd_version, d.icd_code, t.long_title
+  ORDER BY n_icu_admissions DESC LIMIT 20
+)"), caption = "Top 20 diagnoses among ICU admissions"))
+```
+
+## Stay-level analysis dataset (saves Data/cache/stay_data.rds)
+
+Vitals and labs here are **averages over the first 24 h** of the ICU stay, so for patients
+treated in that window they partly come after treatment. modeling.Rmd does not use them as
+confounders; it builds `bl_*` columns (first reading before the first vancomycin dose)
+instead. `vasopressor_any` and `antibiotic_any` cover the whole ICU stay / admission, so
+they are post-treatment too and should not be adjusted for.
+
+```{r}
+cached("vitals_24h", r"(
+  SELECT v.stay_id, v.variable, AVG(v.value) AS value
+  FROM vitals v JOIN cohort c ON v.stay_id = c.stay_id
+  WHERE v.charttime BETWEEN c.intime AND c.intime + INTERVAL 24 HOUR
+  GROUP BY v.stay_id, v.variable
+)")
+cached("labs_24h", r"(
+  SELECT c.stay_id, l.variable, AVG(l.value) AS value
+  FROM labs l JOIN cohort c ON l.hadm_id = c.hadm_id
+  WHERE l.charttime BETWEEN c.intime - INTERVAL 6 HOUR AND c.intime + INTERVAL 24 HOUR
+  GROUP BY c.stay_id, l.variable
+)")
+
+first24 <- bind_rows(q("SELECT * FROM vitals_24h"), q("SELECT * FROM labs_24h")) |>
+  pivot_wider(names_from = variable, values_from = value)
+
+vaso_stays <- q("SELECT DISTINCT stay_id FROM vasopressors")$stay_id
+abx_hadm   <- q("SELECT hadm_id FROM abx_admissions")$hadm_id
+comorb     <- q("SELECT * FROM comorbidities")
+
+stay_data <- cohort |>
+  left_join(first24, by = "stay_id") |>
+  left_join(q("SELECT * FROM urine_24h"), by = "stay_id") |>
+  left_join(comorb, by = "hadm_id") |>
+  mutate(across(diabetes:cancer, \(x) coalesce(x, 0L)),
+         vasopressor_any = as.integer(stay_id %in% vaso_stays),  # any time in the ICU stay
+         antibiotic_any  = as.integer(hadm_id %in% abx_hadm),    # any time in the admission
+         bmi = weight_kg / (height_cm / 100)^2)
+
+saveRDS(stay_data, file.path(cache_dir, "stay_data.rds"))
+print(dim(stay_data))
+
+# Binary flags: prevalence
+print(kable(stay_data |>
+        summarise(across(c(death_hosp, death_1yr, diabetes, ckd, heart_failure,
+                           hypertension, copd, cancer, vasopressor_any, antibiotic_any),
+                         \(x) round(100 * mean(x, na.rm = TRUE), 1))) |>
+        pivot_longer(everything(), names_to = "variable", values_to = "pct"),
+      caption = "Prevalence (% of ICU stays)"))
+
+# Missingness of each first-24h measurement (useful for the missing-data option)
+num_vars <- setdiff(names(first24), "stay_id")
+print(kable(tibble(variable  = c(num_vars, "urine_24h_ml", "bmi"),
+             n_present = sapply(variable, \(v) sum(!is.na(stay_data[[v]]))),
+             pct_missing = sapply(variable, \(v) round(100 * mean(is.na(stay_data[[v]])), 1))) |>
+        arrange(pct_missing),
+      caption = "Missingness of first-24h measurements"))
+```
+

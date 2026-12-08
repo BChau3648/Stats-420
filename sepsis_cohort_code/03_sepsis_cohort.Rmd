@@ -1,0 +1,270 @@
+---
+title: "03 - Sepsis cohort and sepsis-only data files"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r run-rmd-helper, include=FALSE}
+# Run the R chunks of another .Rmd file in the global environment
+# (skips chunks marked eval=FALSE). Used instead of source(), which only runs plain .R files.
+run_rmd <- function(path, envir = globalenv()) {
+  lines  <- readLines(path, warn = FALSE)
+  starts <- grep("^```\\{r", lines)
+  ends   <- grep("^```\\s*$", lines)
+  for (s in starts) {
+    e <- min(ends[ends > s])
+    if (grepl("eval\\s*=\\s*FALSE", lines[s])) next
+    if (e > s + 1) eval(parse(text = lines[(s + 1):(e - 1)]), envir = envir)
+  }
+  invisible(path)
+}
+```
+
+Sepsis = explicit ICD codes (ICD-9 995.91, 995.92, 785.52; ICD-10 A40.x, A41.x, R65.20, R65.21).
+Codes cover the whole admission and carry no time stamp; ricu's sep3 is a time-stamped alternative.
+Writes Data/Sepsis/sepsis_stays.csv/.rds and one Parquet file per raw table. Needs 02_build_icu_dataset.Rmd.
+
+```{r}
+if (!exists("con") || !DBI::dbIsValid(con)) {
+  run_rmd(if (file.exists("01_setup_duckdb.Rmd")) "01_setup_duckdb.Rmd" else "Code/01_setup_duckdb.Rmd")
+}
+
+sepsis_dir <- file.path(proj_dir, "Data", "Sepsis")
+dir.create(sepsis_dir, showWarnings = FALSE)
+
+cached("sepsis_admissions", r"(
+  SELECT CAST(hadm_id AS BIGINT) AS hadm_id,
+         MAX(CASE WHEN (icd_version = '9'  AND icd_code = '78552')
+                   OR (icd_version = '10' AND icd_code = 'R6521')
+                  THEN 1 ELSE 0 END) AS septic_shock,
+         MAX(CASE WHEN (icd_version = '9'  AND icd_code IN ('99592', '78552'))
+                   OR (icd_version = '10' AND icd_code IN ('R6520', 'R6521'))
+                  THEN 1 ELSE 0 END) AS severe_sepsis_or_shock,
+         STRING_AGG(DISTINCT icd_code, ';') AS sepsis_codes
+  FROM diagnoses_icd
+  WHERE (icd_version = '9'  AND icd_code IN ('99591', '99592', '78552'))
+     OR (icd_version = '10' AND (icd_code LIKE 'A40%' OR icd_code LIKE 'A41%'
+                                 OR icd_code IN ('R6520', 'R6521')))
+  GROUP BY hadm_id
+)")
+
+# ICU stays in sepsis admissions. sepsis_stay_number = 1 marks each patient's first one.
+cached("sepsis_stays", r"(
+  SELECT c.*, s.septic_shock, s.severe_sepsis_or_shock, s.sepsis_codes,
+         ROW_NUMBER() OVER (PARTITION BY c.subject_id ORDER BY c.intime) AS sepsis_stay_number
+  FROM cohort c JOIN sepsis_admissions s ON c.hadm_id = s.hadm_id
+)")
+
+if (!exists("stay_data")) stay_data <- readRDS(file.path(cache_dir, "stay_data.rds"))
+sepsis_data <- stay_data |>
+  inner_join(q(r"(SELECT stay_id, septic_shock, severe_sepsis_or_shock, sepsis_codes,
+                         sepsis_stay_number FROM sepsis_stays)"), by = "stay_id")
+
+saveRDS(sepsis_data, file.path(sepsis_dir, "sepsis_stays.rds"))
+write.csv(sepsis_data, file.path(sepsis_dir, "sepsis_stays.csv"), row.names = FALSE)
+
+cat("Sepsis ICU stays:", nrow(sepsis_data),
+    "| patients:", n_distinct(sepsis_data$subject_id),
+    "| admissions:", n_distinct(sepsis_data$hadm_id), "\n")
+print(kable(sepsis_data |>
+        group_by(first_stay = sepsis_stay_number == 1) |>
+        summarise(n_stays = n(),
+                  pct_septic_shock = round(100 * mean(septic_shock), 1),
+                  pct_vasopressor  = round(100 * mean(vasopressor_any), 1),
+                  pct_death_hosp   = round(100 * mean(death_hosp), 1),
+                  pct_death_1yr    = round(100 * mean(death_1yr), 1)),
+      caption = "Sepsis ICU stays: first vs later stays per patient"))
+```
+
+### Sepsis patients' rows of each raw table
+
+```{r}
+# Tables not in the Project-specific folder that are useful for sepsis
+csv_view("microbiologyevents", file.path(raw_dir, "hosp/microbiologyevents.csv.gz"))
+
+# Convert the text columns to proper types by column name
+num_ids <- c("subject_id", "hadm_id", "stay_id", "caregiver_id", "pharmacy_id",
+             "labevent_id", "specimen_id", "microevent_id", "micro_specimen_id",
+             "orderid", "linkorderid", "itemid", "spec_itemid", "test_itemid",
+             "org_itemid", "ab_itemid", "seq_num", "emar_seq", "poe_seq", "test_seq",
+             "isolate_num", "warning", "hospital_expire_flag", "anchor_age",
+             "anchor_year", "icd_version")
+num_dbl <- c("valuenum", "amount", "rate", "patientweight", "totalamount",
+             "originalamount", "originalrate", "ref_range_lower", "ref_range_upper")
+typed_select <- function(view) {
+  cols <- q(sprintf("DESCRIBE %s", view))$column_name
+  paste(vapply(cols, function(col) {
+    if (col %in% num_ids) sprintf('TRY_CAST("%s" AS BIGINT) AS "%s"', col, col)
+    else if (col %in% num_dbl) sprintf('TRY_CAST("%s" AS DOUBLE) AS "%s"', col, col)
+    else if (grepl("(time|date)$", col) || col == "dod")
+      sprintf('TRY_CAST("%s" AS TIMESTAMP) AS "%s"', col, col)
+    else sprintf('"%s"', col)
+  }, ""), collapse = ", ")
+}
+
+# Write the sepsis patients' rows of one table to Data/Sepsis/<table>.parquet
+export_subset <- function(view, key) {
+  f <- file.path(sepsis_dir, paste0(view, ".parquet"))
+  if (!file.exists(f)) {
+    dbExecute(con, sprintf(
+      "COPY (SELECT %s FROM %s WHERE TRY_CAST(%s AS BIGINT) IN
+             (SELECT DISTINCT %s FROM sepsis_stays)) TO '%s' (FORMAT parquet)",
+      typed_select(view), view, key, key, f))
+  }
+  invisible(f)
+}
+
+for (t in c("chartevents", "inputevents", "outputevents")) export_subset(t, "stay_id")
+for (t in c("admissions", "diagnoses_icd", "labevents", "emar", "prescriptions",
+            "pharmacy", "microbiologyevents")) export_subset(t, "hadm_id")
+export_subset("patients", "subject_id")
+
+# emar_detail has no hadm_id: keep the rows whose emar_id is in the sepsis eMAR subset
+f <- file.path(sepsis_dir, "emar_detail.parquet")
+if (!file.exists(f)) {
+  dbExecute(con, sprintf(
+    "COPY (SELECT %s FROM emar_detail WHERE emar_id IN
+           (SELECT emar_id FROM read_parquet('%s'))) TO '%s' (FORMAT parquet)",
+    typed_select("emar_detail"), file.path(sepsis_dir, "emar.parquet"), f))
+}
+
+# What was written
+files <- list.files(sepsis_dir, pattern = "\\.parquet$", full.names = TRUE)
+print(kable(tibble(file = basename(files),
+             rows = vapply(files, \(f) q(sprintf(
+               "SELECT COUNT(*) AS n FROM read_parquet('%s')", f))$n, numeric(1)),
+             size_mb = round(file.size(files) / 1e6, 1)),
+      caption = "Sepsis data files in Data/Sepsis"))
+```
+
+## Demographics of the sepsis cohort
+
+One row per patient: each patient's first sepsis ICU stay (`sepsis_stay_number = 1`).
+Race is shown both as recorded in MIMIC-IV and grouped into broad categories. The
+grouping is a choice: Portuguese is counted as White and South American as
+Hispanic/Latino, and "Unknown", "Unable to obtain" and "Patient declined" are combined.
+Each table is also saved as a CSV in `Data/Sepsis/tables/` (`demographics_gender.csv`,
+`demographics_race_group.csv`, `demographics_race.csv`, `demographics_age_group.csv`,
+`demographics_insurance.csv`, `demographics_admission_type.csv`,
+`demographics_age_summary.csv`, `demographics_sex_by_race.csv`).
+
+```{r sepsis-demographics}
+sepsis_patients <- sepsis_data |> filter(sepsis_stay_number == 1)
+cat("Sepsis patients (first sepsis ICU stay):", nrow(sepsis_patients), "\n")
+
+# Every demographic table is also saved as a CSV in Data/Sepsis/tables/
+tables_dir <- file.path(sepsis_dir, "tables")
+dir.create(tables_dir, showWarnings = FALSE)
+
+# Counts and percentages of one categorical variable; NA is shown as "Missing".
+# Prints the table and saves it as Data/Sepsis/tables/demographics_<var>.csv
+demo_table <- function(df, var, caption) {
+  out <- df |>
+    mutate(value = coalesce(as.character(.data[[var]]), "Missing")) |>
+    count(value, sort = TRUE) |>
+    mutate(pct = round(100 * n / sum(n), 1)) |>
+    rename(!!var := value)
+  print(kable(out, caption = caption))
+  write.csv(out, file.path(tables_dir, paste0("demographics_", var, ".csv")), row.names = FALSE)
+  invisible(out)
+}
+
+sepsis_patients <- sepsis_patients |>
+  mutate(
+    race_group = case_when(
+      grepl("^WHITE|^PORTUGUESE", race)                     ~ "White",
+      grepl("^BLACK", race)                                 ~ "Black",
+      grepl("^HISPANIC|^SOUTH AMERICAN", race)              ~ "Hispanic/Latino",
+      grepl("^ASIAN", race)                                 ~ "Asian",
+      grepl("^UNKNOWN|^UNABLE|DECLINED", race) | is.na(race) ~ "Unknown",
+      TRUE                                                  ~ "Other"),
+    age_group = cut(age, breaks = c(-Inf, 44, 64, 79, Inf),
+                    labels = c("18-44", "45-64", "65-79", "80+")))
+
+demo_table(sepsis_patients, "gender",         "Sex")
+demo_table(sepsis_patients, "race_group",     "Race (grouped)")
+demo_table(sepsis_patients, "race",           "Race (as recorded)")
+demo_table(sepsis_patients, "age_group",      "Age group")
+demo_table(sepsis_patients, "insurance",      "Insurance")
+demo_table(sepsis_patients, "admission_type", "Admission type")
+age_summary <- sepsis_patients |>
+  summarise(n = n(), mean = round(mean(age), 1), sd = round(sd(age), 1),
+            min = min(age), q1 = quantile(age, 0.25), median = median(age),
+            q3 = quantile(age, 0.75), max = max(age))
+print(kable(age_summary, caption = "Age (years)"))
+write.csv(age_summary, file.path(tables_dir, "demographics_age_summary.csv"), row.names = FALSE)
+
+# Sex by grouped race
+sex_by_race <- sepsis_patients |>
+  count(race_group, gender) |>
+  pivot_wider(names_from = gender, values_from = n, values_fill = 0) |>
+  mutate(total = rowSums(across(-race_group))) |>
+  arrange(desc(total))
+print(kable(sex_by_race, caption = "Sex by race (grouped)"))
+write.csv(sex_by_race, file.path(tables_dir, "demographics_sex_by_race.csv"), row.names = FALSE)
+```
+
+## Treatments received by sepsis patients
+
+Counts every drug or fluid actually given to the sepsis ICU stays, from two sources:
+
+- **eMAR** (`emar`): medications administered on the wards and in the ICU
+  (`event_txt = 'Administered'`), linked to a stay by admission and counted only if
+  given between ICU admission and discharge.
+- **ICU inputs** (`inputevents`): IV drugs and fluids charted in the ICU, named via `d_items`.
+
+`n_stays` / `pct_stays`: stays that received the treatment at any time during the ICU stay.
+`n_stays_24h` / `pct_stays_24h`: stays that received it within the first 24 h of ICU admission.
+Percentages are of all sepsis ICU stays. The full table is saved to
+`Data/Sepsis/sepsis_treatments.csv`, and split by source into
+`Data/Sepsis/tables/treatments_emar.csv` and `treatments_inputevents.csv`.
+
+```{r sepsis-treatments}
+cached("sepsis_treatments", sprintf(r"(
+  WITH stays AS (SELECT stay_id, hadm_id, intime, outtime FROM sepsis_stays),
+  given AS (
+    SELECT 'emar' AS source, NULL AS category, e.medication AS treatment,
+           s.stay_id, s.intime, e.charttime AS given_time
+    FROM read_parquet('%s') e
+    JOIN stays s ON e.hadm_id = s.hadm_id
+    WHERE e.event_txt = 'Administered' AND e.medication IS NOT NULL
+      AND e.charttime BETWEEN s.intime AND s.outtime
+    UNION ALL
+    SELECT 'inputevents' AS source, d.category, d.label AS treatment,
+           s.stay_id, s.intime, ie.starttime AS given_time
+    FROM read_parquet('%s') ie
+    JOIN stays s ON ie.stay_id = s.stay_id
+    LEFT JOIN d_items d ON CAST(d.itemid AS BIGINT) = ie.itemid
+  )
+  SELECT source, category, treatment,
+         COUNT(DISTINCT stay_id) AS n_stays,
+         ROUND(100.0 * COUNT(DISTINCT stay_id) / (SELECT COUNT(*) FROM stays), 1) AS pct_stays,
+         COUNT(DISTINCT CASE WHEN given_time < intime + INTERVAL 24 HOUR THEN stay_id END)
+           AS n_stays_24h,
+         ROUND(100.0 * COUNT(DISTINCT CASE WHEN given_time < intime + INTERVAL 24 HOUR
+                                           THEN stay_id END)
+               / (SELECT COUNT(*) FROM stays), 1) AS pct_stays_24h,
+         COUNT(*) AS n_records
+  FROM given
+  GROUP BY source, category, treatment
+)", file.path(sepsis_dir, "emar.parquet"), file.path(sepsis_dir, "inputevents.parquet")))
+
+sepsis_treatments <- q("SELECT * FROM sepsis_treatments ORDER BY source, n_stays DESC")
+write.csv(sepsis_treatments, file.path(sepsis_dir, "sepsis_treatments.csv"), row.names = FALSE)
+# One file per source in Data/Sepsis/tables/, sorted by number of stays
+for (src in c("emar", "inputevents")) {
+  out <- sepsis_treatments |> filter(source == src) |> select(-source)
+  if (src == "emar") out <- select(out, -category)  # category only exists for ICU inputs
+  write.csv(out, file.path(tables_dir, paste0("treatments_", src, ".csv")), row.names = FALSE)
+}
+
+print(kable(sepsis_treatments |> filter(source == "emar") |> select(-source, -category) |> head(30),
+      caption = "Top 30 medications administered during sepsis ICU stays (eMAR)"))
+print(kable(sepsis_treatments |> filter(source == "inputevents") |> select(-source) |> head(30),
+      caption = "Top 30 ICU inputs during sepsis ICU stays (inputevents)"))
+```

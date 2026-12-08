@@ -1,0 +1,38 @@
+---
+title: "Run the whole pipeline"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Runs the data pipeline in order (01-03), then closes the database. Knit or run from
+the project folder or from Code/. 00_download_mimic.Rmd is one-time and not included.
+modeling.Rmd (the analysis) is not run here: knit it separately after this file.
+
+```{r run-rmd-helper, include=FALSE}
+# Run the R chunks of another .Rmd file in the global environment
+# (skips chunks marked eval=FALSE). Used instead of source(), which only runs plain .R files.
+run_rmd <- function(path, envir = globalenv()) {
+  lines  <- readLines(path, warn = FALSE)
+  starts <- grep("^```\\{r", lines)
+  ends   <- grep("^```\\s*$", lines)
+  for (s in starts) {
+    e <- min(ends[ends > s])
+    if (grepl("eval\\s*=\\s*FALSE", lines[s])) next
+    if (e > s + 1) eval(parse(text = lines[(s + 1):(e - 1)]), envir = envir)
+  }
+  invisible(path)
+}
+```
+
+```{r run-all}
+code_dir <- if (file.exists("01_setup_duckdb.Rmd")) "." else "Code"
+scripts <- c("01_setup_duckdb.Rmd", "02_build_icu_dataset.Rmd", "03_sepsis_cohort.Rmd")
+for (s in scripts) {
+  message("==== ", s)
+  run_rmd(file.path(code_dir, s))
+}
+dbDisconnect(con, shutdown = TRUE)
+```
