@@ -95,6 +95,9 @@ excluded), from ICU admission to `tx_window_h` hours after.
 ```{r treatment}
 tx_window_h <- 24  # hours after ICU admission
 
+# Loading in sepsis_stays
+sepsis_stays <- readRDS(file.path(sepsis_dir, "sepsis_stays.rds"))
+duckdb::duckdb_register(con, "sepsis_stays", sepsis_stays)
 # First IV vancomycin time per sepsis ICU stay (from either source)
 cached("vanco_first", sprintf(r"(
   WITH stays AS (SELECT stay_id, hadm_id, intime, outtime FROM sepsis_stays),

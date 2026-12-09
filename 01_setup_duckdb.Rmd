@@ -37,10 +37,12 @@ csv_view <- function(name, path) {
     "CREATE OR REPLACE VIEW %s AS SELECT * FROM read_csv('%s', header = true, all_varchar = true)",
     name, path)))
 }
-for (t in c("admissions", "patients", "diagnoses_icd", "chartevents", "labevents",
-            "inputevents", "emar", "emar_detail", "prescriptions", "pharmacy")) {
-  csv_view(t, file.path(psd_dir, paste0(t, ".csv")))
+for (t in c("admissions", "patients", "diagnoses_icd", "labevents",
+            "emar", "emar_detail", "prescriptions", "pharmacy")) {
+  csv_view(t, file.path(raw_dir, paste0("hosp/", t, ".csv.gz")))
 }
+csv_view("chartevents",        file.path(raw_dir, "icu/chartevents.csv.gz"))
+csv_view("inputevents",        file.path(raw_dir, "icu/inputevents.csv.gz"))
 csv_view("icustays",        file.path(raw_dir, "icu/icustays.csv.gz"))
 csv_view("outputevents",    file.path(raw_dir, "icu/outputevents.csv.gz"))
 csv_view("d_items",         file.path(raw_dir, "icu/d_items.csv.gz"))
