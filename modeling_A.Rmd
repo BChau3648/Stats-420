@@ -137,7 +137,7 @@ print(kable(data.frame(w = w, X_vanco = x) |>
 
 ## 9. D: Cross-fitted AIPW (DML)
 
-```{r dml, eval=FALSE}
+```{r dml, cache=TRUE}
 estimate_ate_dml <- function(y, x, z, K = 5, seed = 42, clip_eps = 1e-3) {
 # Assumes:
 #   y : binary (0/1) or continuous outcome vector of length N
@@ -209,12 +209,11 @@ estimate_ate_dml <- function(y, x, z, K = 5, seed = 42, clip_eps = 1e-3) {
   )
 }
 
-# Example usage:
-# dml_res <- estimate_ate_dml(y = y, x = x, z = z, K = 5, seed = 123)
-# cat(sprintf(
-#   "DML ATE: %.4f (SE: %.4f), 95%% CI: [%.4f, %.4f]\n",
-#   dml_res$ate, dml_res$se, dml_res$ci_95["lower"], dml_res$ci_95["upper"]
-# ))
+dml_res <- estimate_ate_dml(y = y, x = x, z = z, K = 5, seed = 42)
+cat(sprintf(
+  "DML ATE: %.4f (SE: %.4f), 95%% CI: [%.4f, %.4f]\n",
+  dml_res$ate, dml_res$se, dml_res$ci_95["lower"], dml_res$ci_95["upper"]
+))
 ```
 
 ## 10. Comparison of estimates
