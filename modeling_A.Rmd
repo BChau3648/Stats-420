@@ -3,12 +3,29 @@ title: "04A - Modeling (version A: missing values kept)"
 output:
   pdf_document: default
   html_document: default
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{longtable}
+  - \usepackage{array}
+  - \usepackage{multirow}
+  - \usepackage{wrapfig}
+  - \usepackage{float}
+  - \usepackage{colortbl}
+  - \usepackage{pdflscape}
+  - \usepackage{tabu}
+  - \usepackage{threeparttable}
+  - \usepackage{threeparttablex}
+  - \usepackage[normalem]{ulem}
+  - \usepackage{makecell}
+  - \usepackage{xcolor}
 ---
 
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE)
 
 library(dplyr)
+library(kableExtra)
+library(flextable)
 ```
 
 ```{r run-rmd-helper, include=FALSE}
@@ -233,3 +250,316 @@ cat(sprintf(
 ```{r cate, eval=FALSE}
 # TODO: effect by subgroup (optional)
 ```
+
+## 13. Effect of Treatment on the Treated (ETT)
+
+```{r ETT, cache=TRUE}
+# ==============================================================================
+# 1. Fit cross-fitted nuisance models for ETT: pi_hat(Z) and mu0_hat(Z)
+# ==============================================================================
+fit_ett_nuisances <- function(y, x, z, K = 5, seed = 42, clip_eps = 1e-3) {
+  stopifnot(length(y) == length(x), nrow(z) == length(x))
+  n <- length(x)
+  set.seed(seed)
+
+  fold_id <- sample(rep(seq_len(K), length.out = n))
+  z_mat <- as.matrix(z)
+
+  pi_hat  <- rep(NA_real_, n)
+  mu0_hat <- rep(NA_real_, n)
+
+  for (k in seq_len(K)) {
+    train_idx <- which(fold_id != k)
+    test_idx  <- which(fold_id == k)
+
+    z_tr <- z_mat[train_idx, , drop = FALSE]
+    z_te <- z_mat[test_idx, , drop = FALSE]
+    x_tr <- x[train_idx]
+    y_tr <- y[train_idx]
+
+    # Propensity score P(X = 1 | Z)
+    fit_pi <- cv_xgb(z_tr, x_tr)
+    pi_pred <- clip01(pred_xgb(fit_pi, z_te))
+    pi_hat[test_idx] <- pmin(pmax(pi_pred, clip_eps), 1 - clip_eps)
+
+    # Untreated outcome regression E[Y | X = 0, Z]
+    idx0 <- which(x_tr == 0)
+    fit_mu0 <- cv_xgb(z_tr[idx0, , drop = FALSE], y_tr[idx0])
+    mu0_hat[test_idx] <- pred_xgb(fit_mu0, z_te)
+  }
+
+  list(pi_hat = pi_hat, mu0_hat = mu0_hat, folds = fold_id)
+}
+
+# ==============================================================================
+# 2. Helper to summarize ETT on a subset of indices (e.g., a column/group)
+# ==============================================================================
+summarize_ett_subset <- function(y, x, pi_hat, mu0_hat, idx) {
+  y_s  <- y[idx]
+  x_s  <- x[idx]
+  pi_s <- pi_hat[idx]
+  m0_s <- mu0_hat[idx]
+
+  n_sub     <- length(idx)
+  n_treated <- sum(x_s == 1)
+  p1_sub    <- mean(x_s == 1)
+
+  if (n_treated < 2 || p1_sub == 0) {
+    return(data.frame(
+      n_total = n_sub,
+      n_treated = n_treated,
+      ett = NA_real_,
+      se = NA_real_,
+      ci_low = NA_real_,
+      ci_high = NA_real_
+    ))
+  }
+
+  resid0 <- y_s - m0_s
+  psi_ett <- (1 / p1_sub) * (
+    x_s * resid0 - ((1 - x_s) * pi_s / (1 - pi_s)) * resid0
+  )
+
+  ett_hat <- mean(psi_ett)
+  se_hat  <- sqrt(stats::var(psi_ett) / n_sub)
+  z_crit  <- stats::qnorm(0.975)
+
+  data.frame(
+    n_total = n_sub,
+    n_treated = n_treated,
+    ett = ett_hat,
+    se = se_hat,
+    ci_low = ett_hat - z_crit * se_hat,
+    ci_high = ett_hat + z_crit * se_hat
+  )
+}
+
+# ==============================================================================
+# 3. Calculate ETT across multiple columns in z
+# ==============================================================================
+# - Binary/logical/factor/low-cardinality columns: evaluated for each level
+# - Continuous/numeric columns: split into binary groups (e.g., >= median vs < median)
+ett_by_z_columns <- function(y, x, z, cols = colnames(z), K = 5, seed = 42, overall_only=FALSE) {
+  z_df <- as.data.frame(z)
+  nuis <- fit_ett_nuisances(y = y, x = x, z = z_df, K = K, seed = seed)
+
+  results <- list()
+
+  # Overall ETT across all rows
+  overall <- summarize_ett_subset(y, x, nuis$pi_hat, nuis$mu0_hat, seq_along(y))
+  overall$column <- "ALL"
+  overall$group  <- "Overall"
+  results[["ALL"]] <- overall
+
+  if (!overall_only)
+    for (col in cols) {
+      v <- z_df[[col]]
+      non_na <- !is.na(v)
+  
+      if (is.logical(v) || is.factor(v) || is.character(v) || length(unique(v[non_na])) <= 5) {
+        lvls <- sort(unique(v[non_na]))
+        for (lv in lvls) {
+          idx <- which(non_na & (v == lv))
+          row_df <- summarize_ett_subset(y, x, nuis$pi_hat, nuis$mu0_hat, idx)
+          row_df$column <- col
+          row_df$group  <- paste0(col, " == ", as.character(lv))
+          results[[paste(col, lv, sep = "::")]] <- row_df
+        }
+      } else if (is.numeric(v)) {
+        med_val <- stats::median(v[non_na])
+  
+        idx_hi <- which(non_na & (v >= med_val))
+        df_hi <- summarize_ett_subset(y, x, nuis$pi_hat, nuis$mu0_hat, idx_hi)
+        df_hi$column <- col
+        df_hi$group  <- paste0(col, " >= median (", round(med_val, 3), ")")
+        results[[paste(col, "hi", sep = "::")]] <- df_hi
+  
+        idx_lo <- which(non_na & (v < med_val))
+        df_lo <- summarize_ett_subset(y, x, nuis$pi_hat, nuis$mu0_hat, idx_lo)
+        df_lo$column <- col
+        df_lo$group  <- paste0(col, " < median (", round(med_val, 3), ")")
+        results[[paste(col, "lo", sep = "::")]] <- df_lo
+      }
+    }
+
+  out <- bind_rows(results)
+  out[, c("column", "group", "n_total", "n_treated", "ett", "se", "ci_low", "ci_high")]
+}
+
+target_cols <- names(z)
+ett_table <- ett_by_z_columns(y = y, x = x, z = z, cols = target_cols, K = 5, seed = 42)
+ett_table_sig <- ett_table %>% 
+  filter(sign(ci_low) == sign(ci_high))
+# Formatting ETT table
+break_long_labels <- function(x) {
+  x <- sub("^race_groupHispanic\\.Latino", "race_group\nHispanic.Latino", x)
+  x <- sub("^careunit_groupSurgical\\.Trauma", "careunit_group\nSurgical.Trauma", x)
+  x <- sub("^admission_groupElective", "admission_group\nElective", x)
+  x
+}
+
+col_widths_in <- c(1.38, 1.38, 0.47, 0.63, 0.51, 0.51, 0.91)
+
+ett_formatted <- ett_table_sig %>%
+  mutate(
+    column    = break_long_labels(column),
+    group     = break_long_labels(group),
+    n_total   = format(n_total, big.mark = ","),
+    n_treated = format(n_treated, big.mark = ","),
+    ett       = sprintf("%.4f", ett),
+    se        = sprintf("%.4f", se),
+    ci_95     = sprintf("[%.4f, %.4f]", ci_low, ci_high)
+  ) %>%
+  select(
+    Column = column,
+    Subgroup = group,
+    N = n_total,
+    `N (Treated)` = n_treated,
+    ETT = ett,
+    SE = se,
+    `95% CI` = ci_95
+  )
+
+# TODO: then do actual CATE`
+ft <- flextable(ett_formatted) %>%
+  theme_booktabs() %>%
+  set_caption(caption = "Cross-fitted ETT estimates across covariates in Z") %>%
+  fontsize(size = 9, part = "all") %>%
+  align(j = 1:2, align = "left", part = "all") %>%
+  align(j = 3:7, align = "right", part = "all") %>%
+  bg(i = ~ seq_len(nrow(ett_formatted)) %% 2 == 0, bg = "#F5F5F5", part = "body") %>%
+  width(j = seq_along(col_widths_in), width = col_widths_in) %>%
+  set_table_properties(layout = "fixed") %>%
+  paginate(init = TRUE, hdr_ftr = TRUE)
+ft
+```
+
+## 14. Grouped ETT
+
+```{r Grouped ETT, cache=TRUE}
+ett_by_grouped_z <- function(y, x, z, grouped_z, K = 5, seed = 42, overall_only = FALSE) {
+  z_df <- as.data.frame(z)
+  nuis <- fit_ett_nuisances(y = y, x = x, z = z_df, K = K, seed = seed)
+
+  results <- list()
+
+  # Overall ETT across all rows
+  overall <- summarize_ett_subset(y, x, nuis$pi_hat, nuis$mu0_hat, seq_along(y))
+  overall$column <- "ALL"
+  overall$group  <- "Overall"
+  results[["ALL"]] <- overall
+
+  if (!overall_only) {
+    for (grp_name in names(grouped_z)) {
+      grp_cols <- grouped_z[[grp_name]]
+      missing_cols <- setdiff(grp_cols, colnames(z_df))
+      if (length(missing_cols) > 0) {
+        stop("Columns missing from z for group '", grp_name, "': ", paste(missing_cols, collapse = ", "))
+      }
+
+      if (length(grp_cols) == 1L) {
+        col <- grp_cols[[1L]]
+        v <- z_df[[col]]
+        non_na <- !is.na(v)
+
+        if (is.logical(v) || is.factor(v) || is.character(v) || length(unique(v[non_na])) <= 5) {
+          lvls <- sort(unique(v[non_na]))
+          for (lv in lvls) {
+            idx <- which(non_na & (v == lv))
+            if (length(idx) > 0L) {
+              row_df <- summarize_ett_subset(y, x, nuis$pi_hat, nuis$mu0_hat, idx)
+              row_df$column <- grp_name
+              row_df$group  <- paste0(col, " == ", as.character(lv))
+              results[[paste(grp_name, lv, sep = "::")]] <- row_df
+            }
+          }
+        } else if (is.numeric(v)) {
+          med_val <- stats::median(v[non_na])
+
+          idx_hi <- which(non_na & (v >= med_val))
+          if (length(idx_hi) > 0L) {
+            df_hi <- summarize_ett_subset(y, x, nuis$pi_hat, nuis$mu0_hat, idx_hi)
+            df_hi$column <- grp_name
+            df_hi$group  <- paste0(col, " >= median (", round(med_val, 3), ")")
+            results[[paste(grp_name, "hi", sep = "::")]] <- df_hi
+          }
+
+          idx_lo <- which(non_na & (v < med_val))
+          if (length(idx_lo) > 0L) {
+            df_lo <- summarize_ett_subset(y, x, nuis$pi_hat, nuis$mu0_hat, idx_lo)
+            df_lo$column <- grp_name
+            df_lo$group  <- paste0(col, " < median (", round(med_val, 3), ")")
+            results[[paste(grp_name, "lo", sep = "::")]] <- df_lo
+          }
+        }
+      } else {
+        # Multi-column group (e.g., one-hot encoded categorical variables)
+        sub_df <- z_df[, grp_cols, drop = FALSE]
+        complete_grp <- stats::complete.cases(sub_df)
+
+        for (col in grp_cols) {
+          idx <- which(complete_grp & (sub_df[[col]] == 1))
+          if (length(idx) > 0L) {
+            row_df <- summarize_ett_subset(y, x, nuis$pi_hat, nuis$mu0_hat, idx)
+            row_df$column <- grp_name
+            row_df$group  <- paste0(col, " == 1")
+            results[[paste(grp_name, col, sep = "::")]] <- row_df
+          }
+        }
+
+        # Reference / baseline category where all one-hot indicators in the group are 0
+        all_zero <- rowSums(as.matrix(sub_df) != 0, na.rm = FALSE) == 0
+        idx_ref <- which(complete_grp & all_zero)
+        if (length(idx_ref) > 0L) {
+          row_df <- summarize_ett_subset(y, x, nuis$pi_hat, nuis$mu0_hat, idx_ref)
+          row_df$column <- grp_name
+          row_df$group  <- paste0(grp_name, " == Reference (all 0)")
+          results[[paste(grp_name, "ref", sep = "::")]] <- row_df
+        }
+      }
+    }
+  }
+
+  out <- dplyr::bind_rows(results)
+  out[, c("column", "group", "n_total", "n_treated", "ett", "se", "ci_low", "ci_high")]
+}
+
+grouped_z <- list(
+  age = c("age"),
+  gender = c("genderM"), 
+  race = c("race_groupAsian", "race_groupBlack", "race_groupHispanic.Latino", 
+           "race_groupOther", "race_groupUnknown"),
+  insurance = c("insuranceMedicaid", "insuranceOther", "insurancePrivate", "insuranceUnknown"),
+  admission = c("admission_groupElective", "admission_groupUrgent"),
+  careunit = c("careunit_groupCardiac", "careunit_groupNeuro", "careunit_groupSurgical.Trauma"),
+  diabetes = c("diabetes"),
+  ckd = c("ckd"),
+  heart_failure = c("heart_failure"),
+  hypertension = c("hypertension"),
+  copd = c("copd"),
+  cancer = c("cancer"),
+  bl_heart_rate = c("bl_heart_rate"),
+  bl_resp_rate = c("bl_resp_rate"),
+  bl_spo2 = c("bl_spo2"),
+  bl_temp_c = c("bl_temp_c"),
+  bl_gcs_eye = c("bl_gcs_eye"),
+  bl_gcs_verbal = c("bl_gcs_verbal"),
+  bl_gcs_motor = c("bl_gcs_motor"),
+  bl_map_noninvasive = c("bl_map_noninvasive"),
+  bl_sbp_noninvasive = c("bl_sbp_noninvasive"),
+  bl_creatinine = c("bl_creatinine"),
+  bl_bun = c("bl_bun"),
+  bl_wbc = c("bl_wbc"),
+  bl_platelets = c("bl_platelets"),
+  bl_sodium = c("bl_sodium"),
+  bl_potassium = c("bl_potassium"),
+  bl_glucose = c("bl_glucose"),
+  bl_hemoglobin = c("bl_hemoglobin")
+)
+
+# Grouping together the one-hot encoded variables does not change significance
+ett_table_grouped <- ett_by_grouped_z(y = y, x = x, z = z, grouped_z = grouped_z, K = 5, seed = 42)
+ett_table_grouped_sig <- ett_table_grouped %>% 
+  filter(sign(ci_low) == sign(ci_high))
+```
+
