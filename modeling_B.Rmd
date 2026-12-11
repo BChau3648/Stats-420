@@ -135,7 +135,7 @@ far too many rounds (102-168 vs 7 for the main fit in a test run), the refits ov
 the interval comes out lopsided. The interval is the vignette's reverse-percentile form:
 [2 * est - q97.5, 2 * est - q2.5].
 
-```{r ipw}
+```{r ipw, cache=TRUE}
 # IPW estimators of the ATE
 ipw_ht <- function(x, y, pi) mean(x * y / pi - (1 - x) * y / (1 - pi))
 ipw_hajek <- function(x, y, pi) {
@@ -248,7 +248,7 @@ zx_mat <- as.matrix(zx)
 
 ### 7.1 XGBoost regression estimate
 
-```{r or-xgb}
+```{r or-xgb, cache=TRUE}
 xgb_y_xz <- cv_xgb(zx, y)
 mu1_xgb  <- pred_xgb(xgb_y_xz, zx, do_x = 1)
 mu0_xgb  <- pred_xgb(xgb_y_xz, zx, do_x = 0)
@@ -283,7 +283,7 @@ patient and average the difference. Version B has no missing values, so the GLM 
 all of its patients. Note that the coefficient on X is a conditional log-odds ratio, not
 the ATE; the ATE comes from the averaged predictions.
 
-```{r or-glm}
+```{r or-glm, cache=TRUE}
 glm_y_xz <- glm(Y ~ ., data = cbind(zx, Y = y), family = binomial())
 glm_ate <- function(mod, newdata) {
   mean(predict(mod, transform(newdata, X = 1), type = "response") -
@@ -311,17 +311,6 @@ print(kable(data.frame(
   caption = "ATE of vancomycin on 30-day mortality (version B): IPW and outcome regression"))
 ```
 
-### 7.3 Negative example: adding a post-treatment variable (optional, skipped for now)
-
-Skipped for now (2026-12-02). In vignette 04 this is a teaching example: refitting the
-outcome model with a variable that vancomycin itself affects (a mediator) shows how
-adjusting for post-treatment variables biases the estimate. Nothing later in the file
-depends on it.
-
-```{r or-mediator, eval=FALSE}
-# OPTIONAL: refit with a variable measured after vancomycin starts, compare in a table
-```
-
 ## 8. C: Augmented inverse propensity weighting (AIPW)
 
 AIPW combines the two models. For each patient it starts from the outcome-model
@@ -340,7 +329,7 @@ resample with their main fits' numbers of rounds, reverse-percentile interval. T
 standard error from the score, sd(psi) / sqrt(n), is printed alongside for reference;
 without cross-fitting it can be too small.
 
-```{r aipw}
+```{r aipw, cache=TRUE}
 aipw_score <- function(x, y, pi, mu1, mu0) {
   mu1 - mu0 + x * (y - mu1) / pi - (1 - x) * (y - mu0) / (1 - pi)
 }
@@ -381,7 +370,7 @@ print(kable(data.frame(
 
 ## 9. D: Cross-fitted AIPW (DML)
 
-```{r dml, eval=FALSE}
+```{r dml, cache=TRUE}
 estimate_ate_dml <- function(y, x, z, K = 5, seed = 42, clip_eps = 1e-3) {
 # Assumes:
 #   y : binary (0/1) or continuous outcome vector of length N
@@ -454,26 +443,132 @@ estimate_ate_dml <- function(y, x, z, K = 5, seed = 42, clip_eps = 1e-3) {
 }
 
 dml_res <- estimate_ate_dml(y = y, x = x, z = z, K = 5, seed = 42)
+ATE_dml <- dml_res$ate
+SE_dml <- dml_res$se
+ci_dml <- c(dml_res$ci_95["lower"], dml_res$ci_95["upper"])
 cat(sprintf(
   "DML ATE: %.4f (SE: %.4f), 95%% CI: [%.4f, %.4f]\n",
-  dml_res$ate, dml_res$se, dml_res$ci_95["lower"], dml_res$ci_95["upper"]
+  ATE_dml, SE_dml, ci_dml[1], ci_dml[2]
 ))
 ```
 
 ## 10. Comparison of estimates
 
-```{r comparison, eval=FALSE}
-# TODO: one table with TV, IPW, OR (XGB, GLM), AIPW, DML and their CIs
+```{r comparison}
+print(kable(data.frame(
+  estimator = c("TV (crude difference)", "IPW: Horvitz-Thompson",
+                "Outcome regression: XGBoost", "Outcome regression: logistic GLM", "AIPW", "DML"),
+  estimate  = pct(c(TV, ATE_ipw, ATE_or_xgb, ATE_or_glm, ATE_aipw, ATE_dml)),
+  ci_lower  = c(NA, pct(ci_ipw[1]), pct(ci_or_xgb[1]), pct(ci_or_glm[1]), pct(ci_aipw[1]),
+                pct(ci_dml[1])),
+  ci_upper  = c(NA, pct(ci_ipw[2]), pct(ci_or_xgb[2]), pct(ci_or_glm[2]), pct(ci_aipw[2]), 
+                pct(ci_dml[2]))),
+  caption = "ATE of vancomycin on 30-day mortality (version B)"))
 ```
 
 ## 11. Sensitivity analysis
 
-```{r sensitivity, eval=FALSE}
+```{r sensitivity}
 # TODO: sensitivity to unobserved confounding (vignette 10)
 ```
 
 ## 12. ETT
 
-```{r cate, eval=FALSE}
-# TODO: effect by subgroup (optional)
+```{r ETT}
+# Fit cross-fitted nuisance models for ETT: pi_hat(Z) and mu0_hat(Z)
+fit_ett_nuisances <- function(y, x, z, K = 5, seed = 42, clip_eps = 1e-3) {
+  stopifnot(length(y) == length(x), nrow(z) == length(x))
+  n <- length(x)
+  set.seed(seed)
+
+  fold_id <- sample(rep(seq_len(K), length.out = n))
+  z_mat <- as.matrix(z)
+
+  pi_hat  <- rep(NA_real_, n)
+  mu0_hat <- rep(NA_real_, n)
+
+  for (k in seq_len(K)) {
+    train_idx <- which(fold_id != k)
+    test_idx  <- which(fold_id == k)
+
+    z_tr <- z_mat[train_idx, , drop = FALSE]
+    z_te <- z_mat[test_idx, , drop = FALSE]
+    x_tr <- x[train_idx]
+    y_tr <- y[train_idx]
+
+    # Propensity score P(X = 1 | Z)
+    fit_pi  <- cv_xgb(z_tr, x_tr)
+    pi_pred <- pred_xgb(fit_pi, z_te)
+    pi_hat[test_idx] <- pmin(pmax(pi_pred, clip_eps), 1 - clip_eps)
+
+    # Untreated outcome regression E[Y | X = 0, Z]
+    idx0    <- which(x_tr == 0)
+    fit_mu0 <- cv_xgb(z_tr[idx0, , drop = FALSE], y_tr[idx0])
+    mu0_hat[test_idx] <- pred_xgb(fit_mu0, z_te)
+  }
+
+  list(pi_hat = pi_hat, mu0_hat = mu0_hat, folds = fold_id)
+}
+
+# Summarize ETT on a subset (or full sample) using pre-fitted nuisances
+summarize_ett_subset <- function(y, x, pi_hat, mu0_hat, idx = seq_along(y)) {
+  y_s  <- y[idx]
+  x_s  <- x[idx]
+  pi_s <- pi_hat[idx]
+  m0_s <- mu0_hat[idx]
+
+  n_sub     <- length(idx)
+  n_treated <- sum(x_s == 1)
+  p1_sub    <- mean(x_s == 1)
+
+  if (n_treated < 2 || p1_sub == 0) {
+    return(data.frame(
+      n_total = n_sub,
+      n_treated = n_treated,
+      ett = NA_real_,
+      se = NA_real_,
+      ci_low = NA_real_,
+      ci_high = NA_real_
+    ))
+  }
+
+  resid0  <- y_s - m0_s
+  psi_ett <- (1 / p1_sub) * (x_s * resid0 - ((1 - x_s) * pi_s / (1 - pi_s)) * resid0)
+
+  ett_hat <- mean(psi_ett)
+  se_hat  <- sqrt(stats::var(psi_ett) / n_sub)
+  z_crit  <- stats::qnorm(0.975)
+
+  data.frame(
+    n_total = n_sub,
+    n_treated = n_treated,
+    ett = ett_hat,
+    se = se_hat,
+    ci_low = ett_hat - z_crit * se_hat,
+    ci_high = ett_hat + z_crit * se_hat
+  )
+}
+
+# Calculate overall cross-fitted ETT
+calculate_ett <- function(y, x, z, K = 5, seed = 42, clip_eps = 1e-3) {
+  nuis <- fit_ett_nuisances(y = y, x = x, z = z, K = K, seed = seed, clip_eps = clip_eps)
+  summarize_ett_subset(y = y, x = x, pi_hat = nuis$pi_hat, mu0_hat = nuis$mu0_hat)
+}
+
+ett_table <- calculate_ett(y = y, x = x, z = z, K = 5, seed = 42)
+
+ett_formatted <- ett_table %>%
+  transmute(
+    N = format(n_total, big.mark = ","),
+    `N (Treated)` = format(n_treated, big.mark = ","),
+    ETT = sprintf("%.4f", ett),
+    SE = sprintf("%.4f", se),
+    `95% CI` = sprintf("[%.4f, %.4f]", ci_low, ci_high)
+  )
+
+print(kable(
+  ett_formatted,
+  align = "r",
+  caption = "Overall cross-fitted ETT estimate"
+))
 ```

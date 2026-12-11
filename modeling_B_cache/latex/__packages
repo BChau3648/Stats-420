@@ -1,0 +1,8 @@
+DBI
+duckdb
+dplyr
+tidyr
+knitr
+data.table
+xgboost
+ggplot2
