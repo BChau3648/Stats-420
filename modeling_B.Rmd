@@ -468,8 +468,356 @@ print(kable(data.frame(
 
 ## 11. Sensitivity analysis
 
-```{r sensitivity}
-# TODO: sensitivity to unobserved confounding (vignette 10)
+This section mirrors vignette 10, *Sensitivity to Unobserved Confounding*, sections 1.1-1.2
+(https://dplecko.com/ci420/R/10-sensitivity.html) on the **version B** (complete-case) cohort.
+
+Because observational analyses remain vulnerable to unmeasured confounding, sensitivity
+analysis answers the question: *How strong would an unobserved confounder have to be to
+materially alter the conclusions?*
+
+### 11.0 Selecting the benchmark covariates
+
+The sensitivity outcome model uses age plus the binary covariates with the largest positive,
+statistically detectable association with 30-day mortality (at most 5). Each of them is later
+hidden in turn to give interpretable reference points for a hypothetical unobserved confounder.
+
+### 11.0 Adjustment set and benchmark covariates
+
+```{r sens-config}
+set.seed(4207)
+
+n_bench             <- 5      # maximum number of benchmark (hidden) covariates
+bench_positive_only <- TRUE   # TRUE: only covariates that raise mortality (as in the vignette);
+                              # FALSE: also protective ones, ranked by |coefficient|
+
+# Cutoff for sum of three Glasgow Coma Scale metrics (eye 1-4 + verbal 1-5 + motor 1-6) as one benchmark,
+# total <= 8 = coma / severe impairment (13-15 mild, 9-12 moderate).
+gcs_cut <- 8
+
+z_dichotomize <- c(
+  # numeric covariates, split at their median
+  list(c("age", "bl_heart_rate", "bl_resp_rate", "bl_spo2", "bl_temp_c",
+         "bl_map_noninvasive", "bl_sbp_noninvasive")),
+  # GCS components hidden together as one benchmark
+  list(gcs_low = list(
+    vars  = c("bl_gcs_eye", "bl_gcs_verbal", "bl_gcs_motor"),
+    fun   = function(d) d$bl_gcs_eye + d$bl_gcs_verbal + d$bl_gcs_motor <= gcs_cut,
+    label = paste0("GCS total <= ", gcs_cut))))
+```
+
+```{r sens-data}
+# Converting categorical variables to binary 0/1.
+zz <- as.data.table(z)
+setnames(zz, make.names(names(zz), unique = TRUE))
+for (v in names(zz)) {
+  col <- zz[[v]]
+  if (is.logical(col)) {
+    set(zz, j = v, value = as.numeric(col))
+  } else if (is.factor(col) || is.character(col)) {
+    f <- factor(col)
+    if (nlevels(f) != 2) stop(v, " has ", nlevels(f), " levels: dummy-code it in z first")
+    message(v, ": coded ", paste0(levels(f), " = ", 0:1, collapse = ", "))
+    set(zz, j = v, value = as.integer(f) - 1L)
+  }
+}
+stopifnot(all(vapply(zz, is.numeric, logical(1))), !anyNA(zz),
+          !any(c("X", "Y") %in% names(zz)))
+
+# Combining outcome, treatment, and confounding factors
+op_dat <- cbind(data.table(Y = as.numeric(y), X = as.numeric(x)), zz)
+stopifnot(all(op_dat$X %in% c(0, 1)), all(op_dat$Y %in% c(0, 1)))
+
+is_bin <- vapply(zz, function(v) all(v %in% c(0, 1)), logical(1))
+cat("Adjustment set: ", ncol(zz), " columns of Z (", sum(is_bin), " binary, ",
+    sum(!is_bin), " numeric), ", nrow(op_dat), " patients\n", sep = "")
+
+# Converting numeric variables to binary
+mk <- function(v, cut) { force(v); force(cut); function(d) d[[v]] > cut }
+dich <- list()
+nms  <- names(z_dichotomize)
+if (is.null(nms)) nms <- rep("", length(z_dichotomize))
+for (i in seq_along(z_dichotomize)) {
+  h <- z_dichotomize[[i]]
+  if (is.character(h)) {
+    for (v in h) {
+      if (!v %in% names(zz)) stop("z_dichotomize: '", v, "' is not a column of z")
+      if (is_bin[[v]]) stop("z_dichotomize: '", v, "' is already binary")
+      cut <- median(zz[[v]])
+      dich[[paste0(v, "_hi")]] <- list(vars = v, fun = mk(v, cut),
+                                       label = paste0(v, " > ", signif(cut, 4)))
+    }
+  } else {
+    if (nms[i] == "") stop("z_dichotomize: list entries need a name")
+    dich[[nms[i]]] <- h
+  }
+}
+z_dichotomize <- dich
+
+hi_map  <- list()
+op_rank <- copy(op_dat)        # copy of the table used only for ranking benchmark candidates
+for (nm in names(z_dichotomize)) {
+  h <- z_dichotomize[[nm]]
+  if (!all(h$vars %in% names(zz))) stop("z_dichotomize '", nm, "': not in z: ",
+                                         paste(setdiff(h$vars, names(zz)), collapse = ", "))
+  if (nm %in% names(zz)) 
+    stop("z_dichotomize: '", nm, "' is already a column of z; rename it")
+  hi <- as.numeric(h$fun(zz[, h$vars, with = FALSE]))
+  if (anyNA(hi) || !all(hi %in% c(0, 1))) 
+    stop("z_dichotomize '", nm, "': fun must return TRUE/FALSE")
+  if (uniqueN(hi) < 2) 
+    stop("z_dichotomize '", nm, "': every patient is on the same side; change the cutoff")
+  if (min(mean(hi), 1 - mean(hi)) < 0.05)
+    warning("z_dichotomize '", nm, 
+            "': fewer than 5% of patients on one side; benchmark will be noisy")
+  hi_map[[nm]] <- list(vars = h$vars, values = hi, 
+                       label = if (is.null(h$label)) nm else h$label)
+  set(op_rank, j = nm, value = hi)
+  set(op_rank, j = intersect(h$vars, names(op_rank)), 
+      value = NULL)  # ranking sees the binary version
+}
+
+if (length(hi_map) > 0) {
+  print(kable(data.frame(benchmark = vapply(hi_map, `[[`, "", "label"),
+                         columns   = vapply(hi_map, 
+                                            function(h) paste(h$vars, collapse = " + "), ""),
+                         n_high    = vapply(hi_map, function(h) sum(h$values), 0),
+                         pct_high  = pct(vapply(hi_map, function(h) mean(h$values), 0)),
+                         row.names = NULL),
+              caption = "Binary benchmarks built from numeric / ordinal columns of Z"))
+}
+```
+
+The ranking model is a logistic regression of death on X and Z (with each `z_dichotomize`
+benchmark's columns replaced by its binary version). We choose 5 variables that have a significant coefficient (p < 0.05) and, by default, a positive coefficient.
+
+```{r sens-select}
+rank_model <- glm(Y ~ ., data = op_rank, family = binomial())
+rank_coef  <- summary(rank_model)$coefficients
+
+cand     <- setdiff(names(op_rank)[vapply(op_rank, function(v) all(v %in% c(0, 1)), logical(1))],
+                    c("X", "Y"))
+cand_tab <- rank_coef[rownames(rank_coef) %in% cand, , drop = FALSE]
+cand_tab <- cand_tab[order(if (bench_positive_only) cand_tab[, "Estimate"]
+                           else abs(cand_tab[, "Estimate"]), decreasing = TRUE), , drop = FALSE]
+
+keep <- cand_tab[, "Pr(>|z|)"] < 0.05
+if (bench_positive_only) keep <- keep & cand_tab[, "Estimate"] > 0
+keep[is.na(keep)] <- FALSE
+z_bin <- head(rownames(cand_tab)[keep], n_bench)
+
+if (length(z_bin) < n_bench) {
+  warning("Only ", length(z_bin), " candidate(s) pass the selection rule; z_bin is shortened.")
+}
+stopifnot(length(z_bin) > 0)
+
+bench_label <- vapply(z_bin, function(b) if (b %in% names(hi_map)) hi_map[[b]]$label else b,
+                      character(1))
+
+sel_out <- as.data.frame(cand_tab)
+sel_out$selected <- rownames(sel_out) %in% z_bin
+print(kable(sel_out, digits = 4,
+            caption = "Benchmark candidates (binary covariates): logistic regression of 30-day mortality"))
+cat("Benchmark covariates (z_bin):", paste(bench_label, collapse = ", "), "\n")
+```
+
+### 11.1 Total risk ratio and E-value
+
+For a binary outcome, the estimand is the total causal risk ratio
+
+TRR = P(Y = 1 | do(X = 1)) / P(Y = 1 | do(X = 0)).
+
+If Z is back-door, the adjustment formula identifies each term:
+P(Y = 1 | do(X = x)) = E_Z[ P(Y = 1 | X = x, Z) ]. The conditional risks are estimated with
+5-fold cross-fitted boosted trees: each patient is predicted by a model trained without them.
+
+The E-value formula is only defined for TRR >= 1, so if vancomycin turns out protective (TRR < 1) the analysis is re-run automatically with the groups swapped, as the vignette suggests.
+
+```{r sens-functions}
+sens_fit_xgb <- function(df, target) {
+  xgb.train(
+    params = list(objective = "binary:logistic", eval_metric = "logloss",
+                  eta = 0.05, max_depth = 3, nthread = 2),
+    data = xgb.DMatrix(as.matrix(df), label = target),
+    nrounds = 150, verbose = 0)
+}
+
+sens_predict_xgb <- function(model, newdata, intervention = NULL, X = "X") {
+  d <- copy(newdata)
+  if (!is.null(intervention)) d[, (X) := intervention]
+  predict(model, as.matrix(d))
+}
+
+# Data for hiding benchmark zj: the table with, for a binary benchmark built from numeric /
+# ordinal columns, those columns replaced by the binary indicator
+sens_bench_data <- function(op_dat, zj, hi_map) {
+  if (!zj %in% names(hi_map)) return(op_dat)
+  d <- copy(op_dat)
+  set(d, j = zj, value = hi_map[[zj]]$values)
+  set(d, j = intersect(hi_map[[zj]]$vars, names(d)), value = NULL)
+  d
+}
+
+sens_run <- function(op_dat, z_bin, hi_map = list(), flip = FALSE, k = 5L, seed = 4207) {
+  op_dat <- copy(op_dat)
+  if (flip) op_dat[, X := 1L - X]
+  set.seed(seed)
+
+  y_nm <- "Y"
+  fold_id  <- sample(rep(seq_len(k), length.out = nrow(op_dat)))
+  df_y_all <- op_dat[, setdiff(names(op_dat), y_nm), with = FALSE]   # X + all of Z
+  y_all    <- op_dat[[y_nm]]
+
+  # Feature table for each benchmark (X + Z, with the benchmark in binary form)
+  bench_feat <- lapply(setNames(z_bin, z_bin), function(zj) {
+    d <- sens_bench_data(op_dat, zj, hi_map)
+    d[, setdiff(names(d), y_nm), with = FALSE]
+  })
+
+  zero <- function() setNames(numeric(length(z_bin)), z_bin)
+  s_y_x1 <- 0; s_y_x0 <- 0; n_tot <- 0L
+  s_z1_x1 <- zero(); s_z1_x0 <- zero(); s_z0_x1 <- zero(); s_z0_x0 <- zero()
+  s_y_x1_z1 <- zero(); s_y_x1_z0 <- zero(); s_y_x0_z1 <- zero(); s_y_x0_z0 <- zero()
+
+  for (fold in seq_len(k)) {
+    idx_test  <- which(fold_id == fold)
+    idx_train <- which(fold_id != fold)
+    n_tot <- n_tot + length(idx_test)
+
+    # Outcome model P(Y = 1 | X, Z), trained without the test fold
+    outcome_model <- sens_fit_xgb(df_y_all[idx_train], y_all[idx_train])
+    outcome_test  <- copy(df_y_all[idx_test])
+
+    s_y_x1 <- s_y_x1 + sum(sens_predict_xgb(outcome_model, outcome_test, 1L))
+    s_y_x0 <- s_y_x0 + sum(sens_predict_xgb(outcome_model, outcome_test, 0L))
+
+    for (zj in z_bin) {
+      feat_j <- bench_feat[[zj]]
+
+      # Outcome model with Z_j in binary form (the main model if Z_j is already binary)
+      if (zj %in% names(hi_map)) {
+        out_model_j <- sens_fit_xgb(feat_j[idx_train], y_all[idx_train])
+      } else {
+        out_model_j <- outcome_model
+      }
+      out_test_j <- copy(feat_j[idx_test])
+
+      # Model for the "hidden" covariate: P(Z_j = 1 | X, Z_-j)
+      sel_vars   <- setdiff(names(feat_j), zj)
+      sel_data   <- feat_j[, sel_vars, with = FALSE]
+      sel_model  <- sens_fit_xgb(sel_data[idx_train], feat_j[[zj]][idx_train])
+      sel_test   <- copy(sel_data[idx_test])
+      q1 <- sens_predict_xgb(sel_model, sel_test, 1L)
+      q0 <- sens_predict_xgb(sel_model, sel_test, 0L)
+
+      s_z1_x1[zj] <- s_z1_x1[zj] + sum(q1)
+      s_z1_x0[zj] <- s_z1_x0[zj] + sum(q0)
+      s_z0_x1[zj] <- s_z0_x1[zj] + sum(1 - q1)
+      s_z0_x0[zj] <- s_z0_x0[zj] + sum(1 - q0)
+
+      # Outcome risk under (X = x, Z_j = z) for all four combinations
+      d1 <- copy(out_test_j); d0 <- copy(out_test_j)
+      d1[, c("X", zj) := list(1L, 1L)]
+      d0[, c("X", zj) := list(1L, 0L)]
+      s_y_x1_z1[zj] <- s_y_x1_z1[zj] + sum(sens_predict_xgb(out_model_j, d1))
+      s_y_x1_z0[zj] <- s_y_x1_z0[zj] + sum(sens_predict_xgb(out_model_j, d0))
+
+      d1[, X := 0L]; d0[, X := 0L]
+      s_y_x0_z1[zj] <- s_y_x0_z1[zj] + sum(sens_predict_xgb(out_model_j, d1))
+      s_y_x0_z0[zj] <- s_y_x0_z0[zj] + sum(sens_predict_xgb(out_model_j, d0))
+    }
+  }
+
+  risk_x1 <- s_y_x1 / n_tot
+  risk_x0 <- s_y_x0 / n_tot
+  trr     <- risk_x1 / risk_x0
+  e_value <- if (trr >= 1) trr + sqrt(trr * (trr - 1)) else NA_real_
+
+  rr_xz <- vapply(z_bin, function(zj)
+    max(s_z1_x1[zj] / s_z1_x0[zj], s_z0_x1[zj] / s_z0_x0[zj]), numeric(1))
+  rr_yz <- vapply(z_bin, function(zj) {
+    rr_x1 <- s_y_x1_z1[zj] / s_y_x1_z0[zj]
+    rr_x0 <- s_y_x0_z1[zj] / s_y_x0_z0[zj]
+    max(rr_x1, rr_x0, 1 / rr_x1, 1 / rr_x0)
+  }, numeric(1))
+  inverse_bias <- (rr_xz + rr_yz - 1) / (rr_xz * rr_yz)
+
+  list(flip = flip, risk_x1 = risk_x1, risk_x0 = risk_x0, trr = trr, e_value = e_value,
+       rr_xz = rr_xz, rr_yz = rr_yz, adj_bound = trr * inverse_bias)
+}
+```
+
+```{r e-value}
+sens <- sens_run(op_dat, z_bin, hi_map, flip = FALSE)
+
+if (sens$trr < 1) {
+  message("TRR = ", round(sens$trr, 3), " < 1: vancomycin looks protective. ",
+          "Re-running with the groups swapped (X = 1 means 'other antibiotics only').")
+  sens <- sens_run(op_dat, z_bin, hi_map, flip = TRUE)
+}
+
+e_value <- sens$e_value
+trr     <- sens$trr
+ref_lab <- if (sens$flip) "other antibiotics only" else "vancomycin"
+
+binary_summary <- data.frame(
+  Quantity = c("$P(Y=1\\mid do(X=1))$", "$P(Y=1\\mid do(X=0))$",
+               "$\\operatorname{TRR}$", "E-value"),
+  Estimate = c(pct(sens$risk_x1), pct(sens$risk_x0), sprintf("%.2f", trr), sprintf("%.2f", e_value))
+)
+print(kable(binary_summary, align = c("l", "c"), row.names = FALSE,
+            caption = paste0("Cross-fitted risks and sensitivity quantities (version B). X = 1: ",
+                             ref_lab, ".")))
+
+# Consistency check with section 7.1: the same standardized risk difference, vancomycin minus
+# other antibiotics. A large gap means the sensitivity outcome model disagrees with 7.1.
+rd_vanco <- if (sens$flip) sens$risk_x0 - sens$risk_x1 else sens$risk_x1 - sens$risk_x0
+cat("Risk difference implied by this section:", pct(rd_vanco, 2),
+    if (exists("ATE_or_xgb")) paste0("| outcome regression, XGBoost (7.1): ", 
+                                     pct(ATE_or_xgb, 2)), "\n")
+```
+
+For an observed risk ratio RR > 1, the E-value is E(RR) = RR + sqrt(RR (RR - 1)). To explain
+the estimated association completely, an unobserved confounder would need risk-ratio
+associations of at least `r sprintf("%.2f", e_value)` with both the treatment and 30-day
+death, conditional on the measured covariates.
+
+### 11.2 Benchmarking with observed covariates
+
+Each selected Z_j is treated as if it were hidden, and two strengths are computed:
+
+- RR_XZj = max over z_j of P(Z_j = z_j | X = 1, Z_-j) / P(Z_j = z_j | X = 0, Z_-j)
+- RR_ZjY = max over x, z_j of P(Y = 1 | X = x, Z_j = z_j, Z_-j) / P(Y = 1 | X = x, Z_j = 1 - z_j, Z_-j)
+
+Both are standardized averages over the empirical distribution of Z_-j, where Z_-j is the
+rest of the adjustment set (numeric covariates included). They are heuristic benchmarks, not
+worst-case bounds, and not claims that an unobserved confounder must resemble a measured
+covariate. The adjusted lower bound is TRR * (RR_XZj + RR_ZjY - 1) / (RR_XZj * RR_ZjY).
+
+```{r binary-loco}
+binary_loco <- data.frame(
+  Hidden.covariate = bench_label,
+  `$RR_{XZ_j}$` = sprintf("%.2f", sens$rr_xz),
+  `$RR_{Z_jY}$` = sprintf("%.2f", sens$rr_yz),
+  `Adjusted lower bound` = sprintf("%.2f", sens$adj_bound),
+  check.names = FALSE
+)
+binary_loco <- binary_loco[order(sens$rr_xz, decreasing = TRUE), ]
+
+print(kable(binary_loco, align = c("l", "c", "c", "c"), row.names = FALSE,
+            caption = "Leave-one-confounder-out benchmarks on the risk-ratio scale (version B)."))
+```
+
+```{r sens-summary, results="asis"}
+cat(sprintf(paste0(
+  "The E-value was %.2f (TRR = %.2f%s). An unmeasured confounder would fully explain the ",
+  "observed association if it were linked to both the treatment and death by a risk ratio of ",
+  "at least %.2f each, beyond the covariates already included.\n\n"),
+  e_value, trr, if (sens$flip) ", groups swapped" else "", e_value))
+for (i in order(sens$rr_xz, decreasing = TRUE)) {
+  cat(sprintf("- A confounder as strong as `%s` (RR with treatment %.2f, with death %.2f) would lower the bias-adjusted risk ratio to %.2f.\n",
+              bench_label[i], sens$rr_xz[i], sens$rr_yz[i], sens$adj_bound[i]))
+}
+cat("\nAn adjusted bound near 1.00 means a confounder of that strength would remove the association.\n")
 ```
 
 ## 12. ETT
