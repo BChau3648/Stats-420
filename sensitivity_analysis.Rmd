@@ -1,0 +1,312 @@
+---
+title: "Sensitivity analysis (vignette 10)"
+output:
+  pdf_document: default
+  html_document: default
+params:
+  data_file: "their_data.rds"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Stand-alone copy of section 11 of `modeling_A.Rmd`, so the sensitivity analysis can be
+run on another dataset. Only the data chunk below needs editing.
+
+## Data
+
+```{r data}
+library(data.table)
+library(xgboost)
+library(knitr)
+
+# One row per patient. Set the path here or with
+#   rmarkdown::render("sensitivity_analysis.Rmd", params = list(data_file = "..."))
+# .rds, .csv and .parquet files are read.
+data_file <- params$data_file
+dat <- switch(tolower(tools::file_ext(data_file)),
+  rds     = readRDS(data_file),
+  csv     = read.csv(data_file),
+  parquet = arrow::read_parquet(data_file),
+  stop("Unsupported file type: ", data_file))
+
+X <- "X_vanco"   # name of the 0/1 treatment column
+Y <- "Y_death"   # name of the 0/1 outcome column
+Z_comorb <- c("diabetes", "ckd", "heart_failure", "hypertension", "copd", "cancer")
+# dat must also contain age (numeric) and male (0/1)
+
+# Percent formatting used in Table 2 (as defined in modeling.Rmd)
+pct <- function(x, digits = 1) paste0(formatC(100 * x, format = "f", digits = digits), "%")
+
+# Required columns: all present, 0/1 where binary, and no missing values
+need <- c(Y, X, "age", "male", Z_comorb)
+missing_cols <- setdiff(need, names(dat))
+if (length(missing_cols) > 0) stop("Missing column(s): ", paste(missing_cols, collapse = ", "))
+for (v in setdiff(need, "age")) {
+  if (!all(dat[[v]] %in% c(0, 1))) stop(v, " must be coded 0/1 with no missing values")
+}
+if (anyNA(dat$age)) stop("age has missing values")
+cat("Patients:", nrow(dat), "\n")
+```
+
+## 11. Sensitivity analysis
+
+This section mirrors vignette 10, *Sensitivity to Unobserved Confounding*, sections 1.1-1.2
+(https://dplecko.com/ci420/R/10-sensitivity.html). 
+
+Because this analysis adjusted for only a limited set of covariates, we assessed how sensitive the result is to unmeasured confounding. 
+Sensitivity Analysis answers the question, 'How strong would an unobserved confounder have to be to materially alter the conclusions?'
+
+```{r sens-setup}
+# From the vignette's setup chunk (pct() is already defined in modeling.Rmd, with 1 digit
+# instead of the vignette's 2, so it is not redefined here)
+set.seed(4207)
+
+show_table <- function(x, caption, align = NULL) {
+  knitr::kable(x, caption = caption, align = align, row.names = FALSE)
+}
+```
+
+
+
+### 11.0 Sensitvity Analysis
+
+Sensitivity Analysis adapted from Vignette 10. Sensitivity to Unobserved Confounding. 
+The outcome model uses comorbidity components (type = binary) with the largest positive, 
+statistically detectable associations with mortality. 
+
+We then hide each selected component in turn and ask how strongly it behaves as a confounder. This leave-one-confounder-out exercise gives interpretable reference points for a hypothetical unobserved.
+
+```{r sens-data}
+# Section 1. 
+# Y_death ~ X_vanco + age + male + diabetes + ckd + heart_failure + hypertension + copd + cancer
+op <- as.data.table(dat)[, c(Y, X, "age", "male", Z_comorb), with = FALSE]
+
+# Logistic Regression
+selection_model <- glm(
+  reformulate(setdiff(names(op), Y), response = Y),
+  data = op,
+  family = binomial()
+)
+
+selection_coef <- summary(selection_model)$coefficients
+selection_coef <- selection_coef[
+  order(selection_coef[, "Estimate"], decreasing = TRUE),
+]
+
+selected <- selection_coef[, "Estimate"] > 0 &
+  selection_coef[, "Pr(>|z|)"] < 0.05
+selected_comorbidities <- setdiff(rownames(selection_coef)[selected],
+                                  c("age", X, "(Intercept)"))  # ADDED: X and intercept
+z_bin <- selected_comorbidities[1:5]
+
+# Returns Top 5 Coefficients
+if (anyNA(z_bin)) {
+  warning("Only ", sum(!is.na(z_bin)), " candidate(s) have a positive, significant ",
+          "coefficient; z_bin is shortened to those.")
+  z_bin <- z_bin[!is.na(z_bin)]
+}
+stopifnot(length(z_bin) > 0)  # ADDED
+
+op_dat <- op[, c(Y, X, "age", z_bin), with = FALSE]
+setnames(op_dat, c(Y, X), c("Y", "X"))
+
+show_table(as.data.frame(selection_coef), "Selection model: logistic regression of death")
+op_dat[1:6]
+```
+
+### 11.1 Total risk ratio and E-value
+
+For a binary outcome, the estimand is the total causal risk ratio
+
+TRR = P(Y = 1 | do(X = 1)) / P(Y = 1 | do(X = 0)).
+
+If Z is back-door, the adjustment formula identifies each term:
+P(Y = 1 | do(X = x)) = E_Z[ P(Y = 1 | X = x, Z) ]. The conditional risks are estimated with
+cross-fitted boosted trees: each patient is predicted by a model trained without them.
+
+```{r xgb-helpers}
+fit_xgb <- function(df, y) {
+  dtrain <- xgb.DMatrix(as.matrix(df), label = y)
+  xgb.train(
+    params = list(
+      objective = "binary:logistic",
+      eval_metric = "logloss",
+      eta = 0.05,
+      max_depth = 3,
+      nthread = 2
+    ),
+    data = dtrain,
+    nrounds = 150,
+    verbose = 0
+  )
+}
+
+predict_xgb <- function(model, newdata, intervention = NULL, X = "X") {
+  d <- copy(newdata)
+  if (!is.null(intervention)) d[, (X) := intervention]
+  predict(model, as.matrix(d))
+}
+```
+
+```{r cross-fitting}
+x_nm <- "X"
+y_nm <- "Y"
+
+k <- 5L
+fold_id <- sample(rep(seq_len(k), length.out = nrow(op_dat)))
+
+df_y_all <- op_dat[, setdiff(names(op_dat), y_nm), with = FALSE]
+y_all <- op_dat[[y_nm]]
+
+s_y_x1 <- 0
+s_y_x0 <- 0
+n_tot <- 0L
+
+s_z1_x1 <- setNames(numeric(length(z_bin)), z_bin)
+s_z1_x0 <- setNames(numeric(length(z_bin)), z_bin)
+s_z0_x1 <- setNames(numeric(length(z_bin)), z_bin)
+s_z0_x0 <- setNames(numeric(length(z_bin)), z_bin)
+
+s_y_x1_z1 <- setNames(numeric(length(z_bin)), z_bin)
+s_y_x1_z0 <- setNames(numeric(length(z_bin)), z_bin)
+s_y_x0_z1 <- setNames(numeric(length(z_bin)), z_bin)
+s_y_x0_z0 <- setNames(numeric(length(z_bin)), z_bin)
+
+for (fold in seq_len(k)) {
+  idx_test <- which(fold_id == fold)
+  idx_train <- which(fold_id != fold)
+  n_fold <- length(idx_test)
+  n_tot <- n_tot + n_fold
+
+  outcome_model <- fit_xgb(df_y_all[idx_train], y_all[idx_train])
+  outcome_test <- copy(df_y_all[idx_test])
+
+  p_x1 <- predict_xgb(outcome_model, outcome_test, intervention = 1L)
+  p_x0 <- predict_xgb(outcome_model, outcome_test, intervention = 0L)
+  s_y_x1 <- s_y_x1 + sum(p_x1)
+  s_y_x0 <- s_y_x0 + sum(p_x0)
+
+  for (zj in z_bin) {
+    selection_vars <- setdiff(names(op_dat), c(y_nm, zj))
+    selection_data <- op_dat[, ..selection_vars]
+    selection_model <- fit_xgb(
+      selection_data[idx_train],
+      op_dat[[zj]][idx_train]
+    )
+
+    selection_test <- copy(selection_data[idx_test])
+    q1 <- predict_xgb(selection_model, selection_test, intervention = 1L)
+    q0 <- predict_xgb(selection_model, selection_test, intervention = 0L)
+
+    s_z1_x1[zj] <- s_z1_x1[zj] + sum(q1)
+    s_z1_x0[zj] <- s_z1_x0[zj] + sum(q0)
+    s_z0_x1[zj] <- s_z0_x1[zj] + sum(1 - q1)
+    s_z0_x0[zj] <- s_z0_x0[zj] + sum(1 - q0)
+
+    d1 <- copy(outcome_test)
+    d0 <- copy(outcome_test)
+    d1[, c("X", zj) := list(1L, 1L)]
+    d0[, c("X", zj) := list(1L, 0L)]
+    s_y_x1_z1[zj] <- s_y_x1_z1[zj] + sum(predict_xgb(outcome_model, d1))
+    s_y_x1_z0[zj] <- s_y_x1_z0[zj] + sum(predict_xgb(outcome_model, d0))
+
+    d1[, X := 0L]
+    d0[, X := 0L]
+    s_y_x0_z1[zj] <- s_y_x0_z1[zj] + sum(predict_xgb(outcome_model, d1))
+    s_y_x0_z0[zj] <- s_y_x0_z0[zj] + sum(predict_xgb(outcome_model, d0))
+  }
+}
+```
+
+The estimated risks, total risk ratio and E-value:
+
+```{r e-value}
+risk_x1 <- s_y_x1 / n_tot
+risk_x0 <- s_y_x0 / n_tot
+trr <- risk_x1 / risk_x0
+
+# ADDED: the formula below is only defined for TRR >= 1 (it gives NaN otherwise)
+if (trr < 1) {
+  warning("TRR = ", round(trr, 3), " < 1: vancomycin looks protective. The E-value and ",
+          "the adjusted bounds below are not valid; recode X so that X = 1 is the ",
+          "higher-risk group (see the note in 11.1).")
+}
+
+e_value <- trr + sqrt(trr * (trr - 1))
+
+binary_summary <- data.frame(
+  Quantity = c(
+    "$P(Y=1\\mid do(X=1))$",
+    "$P(Y=1\\mid do(X=0))$",
+    "$\\operatorname{TRR}$",
+    "E-value"
+  ),
+  Estimate = c(pct(risk_x1), pct(risk_x0), sprintf("%.2f", trr), sprintf("%.2f", e_value))
+)
+
+show_table(
+  binary_summary,
+  "Cross-fitted risks and sensitivity quantities.",
+  align = c("l", "c")
+)
+```
+
+For an observed risk ratio RR > 1, the E-value is E(RR) = RR + sqrt(RR (RR - 1)). To explain
+the estimated association completely, an unobserved confounder would need risk-ratio
+associations of at least `r sprintf("%.2f", e_value)` with both vancomycin and 30-day death,
+conditional on the measured covariates.
+
+**If TRR < 1:** the vignette's answer to its question 3 is to orient the calculation so
+the ratio is above one. To keep the code identical, do that in `sens-data` by swapping the
+groups: add `op[, (X) := 1L - get(X)]` before `op_dat` is built, so `X = 1` means "other
+antibiotics only".
+
+### 11.2 Benchmarking with observed covariates
+
+Each selected Z_j is treated as if it were hidden, and two strengths are computed:
+
+- RR_XZj = max over z_j of P(Z_j = z_j | X = 1, Z_-j) / P(Z_j = z_j | X = 0, Z_-j)
+- RR_ZjY = max over x, z_j of P(Y = 1 | X = x, Z_j = z_j, Z_-j) / P(Y = 1 | X = x, Z_j = 1 - z_j, Z_-j)
+
+Both are standardized averages over the empirical distribution of Z_-j. They are heuristic
+benchmarks, not worst-case bounds, and not claims that an unobserved confounder must
+resemble a measured covariate.
+
+```{r binary-loco}
+rr_xz <- vapply(z_bin, function(zj) {
+  rr1 <- s_z1_x1[zj] / s_z1_x0[zj]
+  rr0 <- s_z0_x1[zj] / s_z0_x0[zj]
+  max(rr1, rr0)
+}, numeric(1))
+
+rr_yz <- vapply(z_bin, function(zj) {
+  rr_x1 <- s_y_x1_z1[zj] / s_y_x1_z0[zj]
+  rr_x0 <- s_y_x0_z1[zj] / s_y_x0_z0[zj]
+  max(rr_x1, rr_x0, 1 / rr_x1, 1 / rr_x0)
+}, numeric(1))
+
+inverse_bias <- (rr_xz + rr_yz - 1) / (rr_xz * rr_yz)
+
+binary_loco <- data.frame(
+  Hidden.covariate = z_bin,
+  `$RR_{XZ_j}$` = sprintf("%.2f", rr_xz),
+  `$RR_{Z_jY}$` = sprintf("%.2f", rr_yz),
+  `Adjusted lower bound` = sprintf("%.2f", trr * inverse_bias),
+  check.names = FALSE
+)
+binary_loco <- binary_loco[order(rr_xz, decreasing = TRUE), ]
+
+show_table(
+  binary_loco,
+  "Leave-one-confounder-out benchmarks on the risk-ratio scale.",
+  align = c("l", "c", "c", "c")
+)
+```
+
+The E-value was 1.40. This means an unmeasured confounder would fully explain the observed association if it were linked to both vancomycin use and death by a risk ratio of at least 1.40 each, beyond the covariates already included.
+
+ A confounder as strong as cancer (a risk ratio of 1.32 with vancomycin use and 1.48 with death) would lower the bias-adjusted risk ratio to 1.00, eliminating the association. By contrast, confounders as strong as chronic kidney disease, chronic obstructive pulmonary disease (COPD) or heart failure would lower it to between 1.07 and 1.08, weakening the association without eliminating it.
+
+The small association seen here is therefore not robust to unmeasured confounding of a strength already observed among the measured covariates.
