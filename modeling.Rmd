@@ -406,9 +406,7 @@ Z_admit <- c("admission_group", "careunit_group")
 # (lactate, pO2, bilirubin, FiO2, arterial BP, weight, height) are left out.
 Z_sev   <- paste0("bl_", c("heart_rate", "resp_rate", "spo2", "temp_c",
                            "gcs_eye", "gcs_verbal", "gcs_motor",
-                           "map_noninvasive", "sbp_noninvasive",
-                           "creatinine", "bun", "wbc", "platelets", "sodium",
-                           "potassium", "glucose", "hemoglobin"))
+                           "map_noninvasive", "sbp_noninvasive"))
 # Comorbidities: ICD-coded flags from 02 (whole admission, untimed; a missing code counts as 0).
 # Chronic conditions, so taken as present before treatment.
 Z_comorb <- c("diabetes", "ckd", "heart_failure", "hypertension", "copd", "cancer")

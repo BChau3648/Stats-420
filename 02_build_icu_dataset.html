@@ -913,12 +913,12 @@ print(kable(q(r&quot;(
 <div id="stay-level-analysis-dataset-saves-datacachestay_data.rds" class="section level2">
 <h2>Stay-level analysis dataset (saves Data/cache/stay_data.rds)</h2>
 <p>Vitals and labs here are <strong>first available readings</strong> of
-the ICU stay, so for patients treated in that window they partly come
-after treatment. modeling.Rmd does not use them as confounders; it
-builds <code>bl_*</code> columns (first reading before the first
-vancomycin dose) instead. <code>vasopressor_any</code> and
-<code>antibiotic_any</code> cover the whole ICU stay / admission, so
-they are post-treatment too and should not be adjusted for.</p>
+the ICU stay (or 6 hours before the ICU stay for labs). modeling.Rmd
+builds <code>bl_*</code> columns that are essentially the same, but
+filter readings even more to be before the first vancomycin dose. Note
+that <code>vasopressor_any</code> and <code>antibiotic_any</code> cover
+the whole ICU stay / admission, so they are post-treatment and should
+not be adjusted for.</p>
 <pre class="r"><code>cached(&quot;vitals_first&quot;, r&quot;(
   SELECT v.stay_id,
          v.variable,

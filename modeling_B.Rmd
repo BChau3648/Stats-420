@@ -382,7 +382,82 @@ print(kable(data.frame(
 ## 9. D: Cross-fitted AIPW (DML)
 
 ```{r dml, eval=FALSE}
-# TODO: K-fold cross-fitting of the nuisance models; Wald CI from the score
+estimate_ate_dml <- function(y, x, z, K = 5, seed = 42, clip_eps = 1e-3) {
+# Assumes:
+#   y : binary (0/1) or continuous outcome vector of length N
+#   x : binary (0/1) treatment indicator vector of length N (e.g., X_vanco)
+#   z : matrix or data.frame of pre-treatment covariates (N x p)
+#   cv_xgb(Z, target), pred_xgb(fit, Z_new), clip01(p) are already defined
+  stopifnot(length(y) == length(x), nrow(z) == length(x))
+  n <- length(x)
+  set.seed(seed)
+
+  # Create K folds for cross-fitting
+  fold_id <- sample(rep(seq_len(K), length.out = n))
+
+  # Containers for out-of-fold nuisance predictions
+  pi_hat  <- rep(NA_real_, n) # P(X = 1 | Z)
+  mu1_hat <- rep(NA_real_, n) # E[Y | X = 1, Z]
+  mu0_hat <- rep(NA_real_, n) # E[Y | X = 0, Z]
+
+  z_mat <- as.matrix(z)
+
+  for (k in seq_len(K)) {
+    train_idx <- which(fold_id != k)
+    test_idx  <- which(fold_id == k)
+
+    z_tr <- z_mat[train_idx, , drop = FALSE]
+    z_te <- z_mat[test_idx, , drop = FALSE]
+    x_tr <- x[train_idx]
+    y_tr <- y[train_idx]
+
+    # Propensity score nuisance model: pi(z) = P(X = 1 | Z)
+    fit_pi <- cv_xgb(z_tr, x_tr)
+    pi_pred <- clip01(pred_xgb(fit_pi, z_te))
+    pi_hat[test_idx] <- pmin(pmax(pi_pred, clip_eps), 1 - clip_eps)
+
+    # Outcome regression nuisance models: mu_1(z) and mu_0(z)
+    # Fit separately on treated (x == 1) and untreated (x == 0) training units
+    idx1 <- which(x_tr == 1)
+    idx0 <- which(x_tr == 0)
+
+    fit_mu1 <- cv_xgb(z_tr[idx1, , drop = FALSE], y_tr[idx1])
+    fit_mu0 <- cv_xgb(z_tr[idx0, , drop = FALSE], y_tr[idx0])
+
+    mu1_hat[test_idx] <- pred_xgb(fit_mu1, z_te)
+    mu0_hat[test_idx] <- pred_xgb(fit_mu0, z_te)
+  }
+
+  # Orthogonal / AIPW influence-style score (Neyman-orthogonal for ATE)
+  # psi(W) = (mu1(Z) - mu0(Z)) + X*(Y - mu1(Z))/pi(Z) - (1 - X)*(Y - mu0(Z))/(1 - pi(Z))
+  aug_treated   <- mu1_hat + x * (y - mu1_hat) / pi_hat
+  aug_untreated <- mu0_hat + (1 - x) * (y - mu0_hat) / (1 - pi_hat)
+  psi <- aug_treated - aug_untreated
+
+  # Cross-fitted ATE estimate and Wald 95% CI
+  ate_hat <- mean(psi)
+  se_hat  <- sqrt(stats::var(psi) / n)
+  z_crit  <- stats::qnorm(0.975)
+  ci_low  <- ate_hat - z_crit * se_hat
+  ci_high <- ate_hat + z_crit * se_hat
+
+  list(
+    ate     = ate_hat,
+    se      = se_hat,
+    ci_95   = c(lower = ci_low, upper = ci_high),
+    psi     = psi,
+    pi_hat  = pi_hat,
+    mu1_hat = mu1_hat,
+    mu0_hat = mu0_hat,
+    folds   = fold_id
+  )
+}
+
+dml_res <- estimate_ate_dml(y = y, x = x, z = z, K = 5, seed = 42)
+cat(sprintf(
+  "DML ATE: %.4f (SE: %.4f), 95%% CI: [%.4f, %.4f]\n",
+  dml_res$ate, dml_res$se, dml_res$ci_95["lower"], dml_res$ci_95["upper"]
+))
 ```
 
 ## 10. Comparison of estimates
@@ -397,7 +472,7 @@ print(kable(data.frame(
 # TODO: sensitivity to unobserved confounding (vignette 10)
 ```
 
-## 12. Heterogeneity (CATE)
+## 12. ETT
 
 ```{r cate, eval=FALSE}
 # TODO: effect by subgroup (optional)

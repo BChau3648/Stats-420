@@ -287,11 +287,7 @@ print(kable(q(r"(
 
 ## Stay-level analysis dataset (saves Data/cache/stay_data.rds)
 
-Vitals and labs here are **first available readings** of the ICU stay, so for patients
-treated in that window they partly come after treatment. modeling.Rmd does not use them as
-confounders; it builds `bl_*` columns (first reading before the first vancomycin dose)
-instead. `vasopressor_any` and `antibiotic_any` cover the whole ICU stay / admission, so
-they are post-treatment too and should not be adjusted for.
+Vitals and labs here are **first available readings** of the ICU stay (or 6 hours before the ICU stay for labs). modeling.Rmd builds `bl_*` columns that are essentially the same, but filter readings even more to be before the first vancomycin dose. Note that `vasopressor_any` and `antibiotic_any` cover the whole ICU stay / admission, so they are post-treatment and should not be adjusted for.
 
 ```{r}
 cached("vitals_first", r"(
