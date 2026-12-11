@@ -287,27 +287,40 @@ print(kable(q(r"(
 
 ## Stay-level analysis dataset (saves Data/cache/stay_data.rds)
 
-Vitals and labs here are **averages over the first 24 h** of the ICU stay, so for patients
+Vitals and labs here are **first available readings** of the ICU stay, so for patients
 treated in that window they partly come after treatment. modeling.Rmd does not use them as
 confounders; it builds `bl_*` columns (first reading before the first vancomycin dose)
 instead. `vasopressor_any` and `antibiotic_any` cover the whole ICU stay / admission, so
 they are post-treatment too and should not be adjusted for.
 
 ```{r}
-cached("vitals_24h", r"(
-  SELECT v.stay_id, v.variable, AVG(v.value) AS value
-  FROM vitals v JOIN cohort c ON v.stay_id = c.stay_id
-  WHERE v.charttime BETWEEN c.intime AND c.intime + INTERVAL 24 HOUR
+cached("vitals_first", r"(
+  SELECT v.stay_id,
+         v.variable,
+         arg_min(v.value, v.charttime) AS value
+  FROM vitals v
+  JOIN cohort c ON v.stay_id = c.stay_id
+  WHERE v.value IS NOT NULL
+    AND v.charttime IS NOT NULL
+    AND v.charttime > c.intime
+    AND v.charttime <= c.outtime
   GROUP BY v.stay_id, v.variable
 )")
-cached("labs_24h", r"(
-  SELECT c.stay_id, l.variable, AVG(l.value) AS value
-  FROM labs l JOIN cohort c ON l.hadm_id = c.hadm_id
-  WHERE l.charttime BETWEEN c.intime - INTERVAL 6 HOUR AND c.intime + INTERVAL 24 HOUR
+
+cached("labs_first", r"(
+  SELECT c.stay_id,
+         l.variable,
+         arg_min(l.value, l.charttime) AS value
+  FROM labs l
+  JOIN cohort c ON l.hadm_id = c.hadm_id
+  WHERE l.value IS NOT NULL
+    AND l.charttime IS NOT NULL
+    AND l.charttime > c.intime - INTERVAL 6 HOUR
+    AND l.charttime <= c.outtime
   GROUP BY c.stay_id, l.variable
 )")
 
-first24 <- bind_rows(q("SELECT * FROM vitals_24h"), q("SELECT * FROM labs_24h")) |>
+first_avail <- bind_rows(q("SELECT * FROM vitals_first"), q("SELECT * FROM labs_first")) |>
   pivot_wider(names_from = variable, values_from = value)
 
 vaso_stays <- q("SELECT DISTINCT stay_id FROM vasopressors")$stay_id
@@ -315,7 +328,7 @@ abx_hadm   <- q("SELECT hadm_id FROM abx_admissions")$hadm_id
 comorb     <- q("SELECT * FROM comorbidities")
 
 stay_data <- cohort |>
-  left_join(first24, by = "stay_id") |>
+  left_join(first_avail, by = "stay_id") |>
   left_join(q("SELECT * FROM urine_24h"), by = "stay_id") |>
   left_join(comorb, by = "hadm_id") |>
   mutate(across(diabetes:cancer, \(x) coalesce(x, 0L)),
@@ -334,12 +347,12 @@ print(kable(stay_data |>
         pivot_longer(everything(), names_to = "variable", values_to = "pct"),
       caption = "Prevalence (% of ICU stays)"))
 
-# Missingness of each first-24h measurement (useful for the missing-data option)
-num_vars <- setdiff(names(first24), "stay_id")
-print(kable(tibble(variable  = c(num_vars, "urine_24h_ml", "bmi"),
-             n_present = sapply(variable, \(v) sum(!is.na(stay_data[[v]]))),
+# Missingness of each first available measurement
+num_vars <- setdiff(names(first_avail), "stay_id")
+print(kable(tibble(variable = c(num_vars, "urine_24h_ml", "bmi"),
+             n_present   = sapply(variable, \(v) sum(!is.na(stay_data[[v]]))),
              pct_missing = sapply(variable, \(v) round(100 * mean(is.na(stay_data[[v]])), 1))) |>
         arrange(pct_missing),
-      caption = "Missingness of first-24h measurements"))
+      caption = "Missingness of first-available measurements"))
 ```
 
