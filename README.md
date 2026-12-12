@@ -92,15 +92,14 @@ Risk difference in percentage points. After weighting, all covariates had a stan
 
 ```
 .
-├── Code/
-│   ├── run_all.Rmd               # Runs 01-03 in order, then closes the database
-│   ├── 00_download_mimic.Rmd     # One-time ricu download/import of MIMIC-IV
-│   ├── 01_setup_duckdb.Rmd       # DuckDB connection, CSV views, helper functions
-│   ├── 02_build_icu_dataset.Rmd  # ICU-stay dataset: demographics, vitals, labs, drugs, comorbidities
-│   ├── 03_sepsis_cohort.Rmd      # Sepsis cohort, demographics, treatments, sepsis-only data files
-│   ├── modeling.Rmd              # Treatment, outcome, adjustment set, data versions A and B
-│   ├── modeling_A.Rmd            # Estimation on version A (missing values kept)
-│   └── modeling_B.Rmd            # Estimation on version B (complete cases)
+├── run_all.Rmd                   # Runs 01-03 in order, then closes the database
+├── 00_download_mimic.Rmd         # One-time ricu download/import of MIMIC-IV
+├── 01_setup_duckdb.Rmd           # DuckDB connection, CSV views, helper functions
+├── 02_build_icu_dataset.Rmd      # ICU-stay dataset: demographics, vitals, labs, drugs, comorbidities
+├── 03_sepsis_cohort.Rmd          # Sepsis cohort, demographics, treatments, sepsis-only data files
+├── modeling.Rmd                  # Treatment, outcome, adjustment set, data versions A and B
+├── modeling_A.Rmd                # Estimation on version A (missing values kept)
+├── modeling_B.Rmd                # Estimation on version B (complete cases)
 └── Data/                         # Not included; see "Data access" below
     ├── miiv/mimiciv-3.1/         # Raw MIMIC-IV (hosp/ and icu/ CSVs)
     ├── Project-specific data/
@@ -162,16 +161,16 @@ The `ricu` import is only needed for ricu concepts such as `sofa` and `sep3`; th
 
 ### 3. Run the pipeline
 
-Use the project folder (or `Code/`) as the working directory.
+Use the project folder (the one containing the `.Rmd` files and `Data/`) as the working directory.
 
 ```r
 # Data pipeline: steps 01-03 (run once; later runs reuse the Parquet cache)
-rmarkdown::render("Code/run_all.Rmd")
+rmarkdown::render("run_all.Rmd")
 
 # Analysis: knit separately after the pipeline has finished
-rmarkdown::render("Code/modeling.Rmd")
-rmarkdown::render("Code/modeling_B.Rmd")   # full estimation on complete cases
-rmarkdown::render("Code/modeling_A.Rmd")   # version A comparison
+rmarkdown::render("modeling.Rmd")
+rmarkdown::render("modeling_B.Rmd")   # full estimation on complete cases
+rmarkdown::render("modeling_A.Rmd")   # version A comparison
 ```
 
 `run_all.Rmd` runs steps 01-03 only. The modeling files read the outputs of steps 01-03 and do not rebuild them. The `.Rmd` files call each other through a small `run_rmd()` helper (instead of `source()`), so each script can also be run on its own once its inputs exist.
