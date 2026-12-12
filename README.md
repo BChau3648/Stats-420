@@ -3,13 +3,11 @@
 **STATS 420 Final Project, UCLA (December 2026)**
 Brian Chau, Jeremy Shiu, Rachel Nguyen
 
-A causal inference analysis in R of whether giving **IV vancomycin within 24 hours of ICU admission** changes **30-day mortality** among patients with sepsis, using [MIMIC-IV v3.1](https://physionet.org/content/mimiciv/3.1/). The code is written as R Markdown files: a DuckDB-based data pipeline, followed by propensity-score, outcome-regression and doubly robust estimators, plus a sensitivity analysis for unmeasured confounding.
-
-The estimation layout follows the course vignettes *Causal Effect Estimation* (vignette 04) and *Sensitivity to Unobserved Confounding* (vignette 10) from <https://dplecko.com/ci420/>.
+A causal inference analysis in R of whether giving **IV vancomycin within 24 hours of ICU admission** changes **30-day mortality** among patients with sepsis, using [MIMIC-IV v3.1](https://physionet.org/content/mimiciv/3.1/). The code is written as R Markdown files: a data pipeline, followed by propensity-score, outcome-regression and doubly robust estimators, and a sensitivity analysis for unmeasured confounding.
 
 ## Summary
 
-Sepsis is one of the leading causes of death worldwide, and vancomycin (an antibiotic used against MRSA) is a common part of empiric sepsis treatment. It can also cause kidney damage, particularly together with piperacillin/tazobactam. Because sepsis acts within hours and withholding standard treatment is ethically difficult, randomized trials are hard to run, so we use observational data and causal inference methods.
+Sepsis is one of the leading causes of death worldwide, and vancomycin (an antibiotic used against MRSA) is a common part of empiric sepsis treatment. It can also cause kidney damage, particularly together with other antibiotics. Because sepsis acts within hours and withholding standard treatment is ethically difficult, randomized trials are hard to run, so we use observational data and causal inference methods.
 
 **Main finding:** among 6,779 ICU sepsis patients, adjusted estimates of the effect of vancomycin on 30-day mortality are small and positive (0.7 to 3.2 percentage points). The intervals for the doubly robust estimators (AIPW, DML) and for outcome regression include zero, so the data do not provide strong evidence that vancomycin changes 30-day mortality. The sensitivity analysis shows that even weak unmeasured confounding could erase the estimate (E-value 1.13), so the results are hypothesis-generating rather than evidence of harm.
 
@@ -29,7 +27,7 @@ Sepsis is one of the leading causes of death worldwide, and vancomycin (an antib
 From 12,052 patients flagged with sepsis, the analysis cohort keeps each patient's first ICU stay that:
 
 - lasted at least 24 hours, so everyone had the full treatment window;
-- had **no vancomycin before ICU admission** (new-user design);
+- had **no vancomycin before ICU admission**;
 - included at least one **other systemic antibiotic** within the first 24 hours (active comparator);
 - has complete information on all adjustment variables (complete cases).
 
@@ -43,7 +41,7 @@ This gives **n = 6,779** (4,111 treated, 2,668 untreated). Complete cases were u
 - **Comorbidities (ICD-coded):** diabetes, chronic kidney disease, heart failure, hypertension, COPD, cancer
 - **Baseline severity:** nine vital-sign measurements: heart rate, respiratory rate, oxygen saturation, temperature, non-invasive mean arterial and systolic blood pressure, and Glasgow Coma Scale eye, verbal and motor scores
 
-Laboratory values were excluded because they were often missing and missingness nearly determined treatment. This is a possible source of residual confounding, since lactate and creatinine are markers of acute severity.
+Laboratory values were excluded because they were often missing, and missingness nearly determined treatment. This is a possible source of residual confounding, since lactate and creatinine are markers of acute severity.
 
 ### Assumptions
 
