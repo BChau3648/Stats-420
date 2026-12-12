@@ -2,9 +2,7 @@
 
 An observational causal-inference analysis in R. It asks whether **adding IV vancomycin to other antibiotics** in the first 24 hours of ICU care changes **30-day mortality** among patients with sepsis. Data come from [MIMIC-IV v3.1](https://physionet.org/content/mimiciv/3.1/).
 
-The pipeline is written as R Markdown files. The first part builds an ICU dataset and a sepsis cohort with DuckDB. The second part estimates the average treatment effect (ATE) with several estimators and checks how sensitive the result is to unmeasured confounding. The estimation layout follows the course vignettes *Causal Effect Estimation* (vignette 04) and *Sensitivity to Unobserved Confounding* (vignette 10) from <https://dplecko.com/ci420/>.
-
-> **Status:** work in progress. The DAG in `modeling.Rmd` (section 5) is still a TODO, and `modeling_A.Rmd` currently stops after the propensity-score and overlap diagnostics (section 6.1).
+The pipeline is written as R Markdown files. The first part builds an ICU dataset and a sepsis cohort with DuckDB. The second part estimates the average treatment effect (ATE) with several estimators and checks how sensitive the result is to unmeasured confounding.
 
 ## Research question
 
