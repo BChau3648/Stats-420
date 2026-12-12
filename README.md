@@ -14,7 +14,7 @@ The pipeline is written as R Markdown files. The first part builds an ICU datase
 | **Comparison** | Vancomycin **plus** other antibiotics (`1`) vs other antibiotics **without** vancomycin (`0`) |
 | **Outcome `Y_death`** | Death within 30 days of ICU admission (in or out of hospital, from `dod`) |
 | **Estimand** | ATE (risk difference in 30-day mortality) |
-| **Adjustment set `Z`** | Age, sex, grouped race, insurance, admission group (emergency / urgent / elective), grouped first care unit (medical / surgical-trauma / cardiac / neuro), six ICD-coded comorbidities, and 17 baseline severity variables (`bl_*`) |
+| **Adjustment set `Z`** | Age, sex, grouped race, insurance, admission group (emergency / urgent / elective), grouped first care unit (medical / surgical-trauma / cardiac / neuro), six ICD-coded comorbidities, and 9 baseline severity variables (`bl_*`) |
 
 ### Cohort restrictions
 
