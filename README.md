@@ -169,6 +169,7 @@ Use the project folder (or `Code/`) as the working directory.
 rmarkdown::render("Code/run_all.Rmd")
 
 # Analysis: knit separately after the pipeline has finished
+rmarkdown::render("Code/modeling.Rmd")
 rmarkdown::render("Code/modeling_B.Rmd")   # full estimation on complete cases
 rmarkdown::render("Code/modeling_A.Rmd")   # version A comparison
 ```
